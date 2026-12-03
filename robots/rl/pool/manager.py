@@ -501,7 +501,10 @@ class SimPoolManager:
                         env=env,
                         start_new_session=True,
                     )
-            deadline = loop.time() + 240.0
+            ready_timeout_s = float(
+                os.environ.get("RPENT_WORKER_READY_TIMEOUT_S", "300.0")
+            )
+            deadline = loop.time() + ready_timeout_s
             while not waiter.done():
                 remaining = deadline - loop.time()
                 if remaining <= 0:

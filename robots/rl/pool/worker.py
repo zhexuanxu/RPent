@@ -120,6 +120,31 @@ def _raise_nofile_limit(target: int = 1048576) -> None:
         pass
 
 
+def _apply_worker_cpu_affinity(worker_id: int) -> None:
+    """Optionally pin this worker to a slice of host CPUs via RPENT_WORKER_CPU_CORES.
+
+    Restricting visible CPUs via sched_setaffinity before simulator import stops
+    IsaacSim / oneTBB / PhysX from spawning dozens of spin-wait threads per worker
+    on high-core hosts (e.g. 168-core nodes running 40+ IsaacSim workers).
+    """
+    raw = os.environ.get("RPENT_WORKER_CPU_CORES", "").strip()
+    if not raw or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        cores_per_worker = int(raw)
+        if cores_per_worker <= 0:
+            return
+        avail = sorted(os.sched_getaffinity(0))
+        if not avail or cores_per_worker >= len(avail):
+            return
+        offset = int(os.environ.get("RPENT_WORKER_CPU_OFFSET", "0").strip() or "0")
+        start = (offset + max(0, worker_id) * cores_per_worker) % len(avail)
+        chosen = {avail[(start + i) % len(avail)] for i in range(cores_per_worker)}
+        os.sched_setaffinity(0, chosen)
+    except (OSError, ValueError):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Length-prefixed binary framing over Unix domain socket
 # ---------------------------------------------------------------------------
@@ -794,6 +819,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     parser = _build_worker_parser()
     args = parser.parse_args()
+    _apply_worker_cpu_affinity(args.worker_id)
     if args.env == "robopaint":
         try:
             args.reward_endpoint = require_reward_endpoint(args.reward_endpoint)
