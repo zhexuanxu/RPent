@@ -97,6 +97,9 @@ def _environment_for_kit(gpu: int | None) -> tuple[int, dict[str, str]]:
     if type(device) is not int or device < 0:
         raise ValueError("RoboUniverse GPU index must be a nonnegative integer")
     env["EMBODY_SIM_GPU"] = str(device)
+    env.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
+    env.setdefault("ACCEPT_EULA", "Y")
+    env.setdefault("PRIVACY_CONSENT", "Y")
     return device, env
 
 
