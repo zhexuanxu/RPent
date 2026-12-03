@@ -570,23 +570,30 @@ def main() -> None:
                 )
                 logger.info("RoboPaint reward service ready at %s: %s", reward_url, status)
 
-        # 2. Start warm simulator pools (optional on router-only nodes)
-        sim_procs: list[tuple[str, str, subprocess.Popen, float]] = []
+        # 2. Start warm simulator pools (optional on router-only nodes).
+        # Start non-Isaac pools in parallel, then serialize IsaacSim pools
+        # (robolab / robodojo / robouniverse) so different Kit/Carbonite versions
+        # (5.0 vs 5.1) never race on /dev/shm/sem.carbonite-sharedmemory during boot.
+        isaac_sim_names = {"robolab", "robodojo", "robouniverse"}
+        fast_sim_procs: list[tuple[str, str, subprocess.Popen, float]] = []
+        isaac_sim_items: list[tuple[str, dict[str, Any]]] = []
         default_sim_timeout = float(cfg.get("startup_timeout_s", 1200.0))
-        for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
-            if only_sims is not None and sim_name not in only_sims:
-                continue
+
+        def _launch_sim(
+            sim_name: str, sim_cfg: dict[str, Any]
+        ) -> tuple[str, str, subprocess.Popen, float]:
             sim_env = {
                 **common_env,
                 **{str(k): str(v) for k, v in (sim_cfg.get("env") or {}).items()},
             }
+            local_cfg = sim_cfg
             if sim_name == "robopaint":
-                _configure_robopaint(sim_cfg, sim_env)
+                _configure_robopaint(local_cfg, sim_env)
                 if reward_url is not None:
-                    sim_cfg = {"reward_endpoint": reward_url, **sim_cfg}
+                    local_cfg = {"reward_endpoint": reward_url, **local_cfg}
             cmd, url = _build_sim_cmd(
                 sim_name,
-                sim_cfg,
+                local_cfg,
                 default_host=host,
                 sam3_pool_url=sam3_pool_url,
                 curobo_endpoints=curobo_endpoints_spec,
@@ -596,10 +603,23 @@ def main() -> None:
             proc = _spawn(svc_name, cmd, log_dir, sim_env)
             procs.append((svc_name, proc))
             restartable_specs[svc_name] = (cmd, sim_env, url, "http")
-            sim_timeout = float(sim_cfg.get("startup_timeout_s", default_sim_timeout))
-            sim_procs.append((sim_name, url, proc, sim_timeout))
+            sim_timeout = float(local_cfg.get("startup_timeout_s", default_sim_timeout))
+            return sim_name, url, proc, sim_timeout
 
-        for sim_name, url, proc, sim_timeout in sim_procs:
+        for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
+            if only_sims is not None and sim_name not in only_sims:
+                continue
+            if sim_name in isaac_sim_names:
+                isaac_sim_items.append((sim_name, sim_cfg))
+            else:
+                fast_sim_procs.append(_launch_sim(sim_name, sim_cfg))
+
+        for sim_name, url, proc, sim_timeout in fast_sim_procs:
+            status = _wait_http_health(url, proc, timeout_s=sim_timeout)
+            logger.info("Simulator pool %s ready at %s: %s", sim_name, url, status)
+
+        for sim_name, sim_cfg in isaac_sim_items:
+            sim_name, url, proc, sim_timeout = _launch_sim(sim_name, sim_cfg)
             status = _wait_http_health(url, proc, timeout_s=sim_timeout)
             logger.info("Simulator pool %s ready at %s: %s", sim_name, url, status)
 
