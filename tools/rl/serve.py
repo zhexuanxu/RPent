@@ -571,7 +571,8 @@ def main() -> None:
                 logger.info("RoboPaint reward service ready at %s: %s", reward_url, status)
 
         # 2. Start warm simulator pools (optional on router-only nodes)
-        sim_procs: list[tuple[str, str, subprocess.Popen]] = []
+        sim_procs: list[tuple[str, str, subprocess.Popen, float]] = []
+        default_sim_timeout = float(cfg.get("startup_timeout_s", 1200.0))
         for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
             if only_sims is not None and sim_name not in only_sims:
                 continue
@@ -595,10 +596,11 @@ def main() -> None:
             proc = _spawn(svc_name, cmd, log_dir, sim_env)
             procs.append((svc_name, proc))
             restartable_specs[svc_name] = (cmd, sim_env, url, "http")
-            sim_procs.append((sim_name, url, proc))
+            sim_timeout = float(sim_cfg.get("startup_timeout_s", default_sim_timeout))
+            sim_procs.append((sim_name, url, proc, sim_timeout))
 
-        for sim_name, url, proc in sim_procs:
-            status = _wait_http_health(url, proc, timeout_s=600.0)
+        for sim_name, url, proc, sim_timeout in sim_procs:
+            status = _wait_http_health(url, proc, timeout_s=sim_timeout)
             logger.info("Simulator pool %s ready at %s: %s", sim_name, url, status)
 
         # 3. Start multi-host SimPoolRouter frontends (optional)
