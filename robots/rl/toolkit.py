@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import io
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -23,14 +24,16 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from robots.rl.envs import get_env_spec, primitive_owner
-from robots.rl.geometry import NATIVE_SIZE
+from robots.rl.geometry import NATIVE_SIZE, display_shape
 from robots.rl.perception import RecordedPerception
 from robots.rl.units import (
     CENTIMETERS,
     EPISODE_CONTRACT_VERSION,
+    PAINT_MAX_WAYPOINTS,
     argument_hint,
     default_image_size,
     publish_tool_schema,
@@ -46,6 +49,26 @@ from rpent.utils.logging import get_logger
 logger = get_logger(__name__)
 
 Vector3 = Annotated[list[float], Field(min_length=3, max_length=3)]
+
+
+def _action_limit(environment: str, requested: int | None) -> int:
+    if environment == "robopaint":
+        return min(requested or PAINT_MAX_WAYPOINTS, PAINT_MAX_WAYPOINTS)
+    return 4 if requested is None else requested
+
+
+def _painting_reference_view(
+    reference: bytes, size: int | None
+) -> tuple[bytes, list[int]]:
+    with Image.open(io.BytesIO(reference)) as image:
+        height, width = display_shape((image.height, image.width), size)
+        if (width, height) == image.size:
+            return reference, [height, width]
+        frame = io.BytesIO()
+        image.resize((width, height), Image.Resampling.LANCZOS).save(
+            frame, format="PNG"
+        )
+        return frame.getvalue(), [height, width]
 
 
 class MoveAction(BaseModel):
@@ -351,6 +374,62 @@ class PositionActionBatch(ActionBatch):
         return self._execute_actions(actions, observe=observe)
 
 
+class PaintMoveAction(BaseModel):
+    """One timed native flange waypoint in the selected frame."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    action: Literal["move_to"]
+    xyz: Vector3 = Field(
+        description="Absolute wrist flange xyz in metres from the mounting base."
+    )
+    orientation_rpy: Vector3 | None = Field(
+        default=None,
+        description="Absolute brush orientation in fixed-axis XYZ radians. Omit to preserve measured orientation.",
+    )
+    duration_s: Annotated[float, Field(ge=0.08, le=20)] = 0.5
+
+
+class PaintBatch(ActionBatch):
+    @tool
+    def execute_actions(
+        self,
+        actions: Annotated[
+            list[PaintMoveAction], Field(min_length=1, max_length=PAINT_MAX_WAYPOINTS)
+        ],
+        observe: str = "none",
+    ) -> ToolResult:
+        """Execute 1..K timed flange waypoints in one native action. Validate the entire list before moving and run waypoints strictly in list order. Stop immediately on contact protection, success, truncation, error or partial motion. Read the measured state, request a post-batch observation, or use view_env to inspect after moving.
+
+        Args:
+            actions: Ordered move_to waypoints with xyz in metres, optional brush orientation_rpy in radians, and duration_s of 0.08 to 20 seconds per waypoint. The total duration must not exceed 20 seconds.
+            observe: Optional post-batch RGB capture ("none", "side", "overhead", or "all"). Defaults to "none".
+        """
+        if sum(item.duration_s for item in actions) > 20 + 1e-9:
+            raise ValueError("Total waypoint duration exceeds 20 seconds")
+        tk = self.toolkit
+        assert tk is not None
+        result = tk._primitives.execute_waypoints(actions)
+        if (
+            observe != "none"
+            and not tk._primitives.ended
+            and tk.infrastructure_error is None
+        ):
+            step = tk._primitives.latest_step
+            result.images, summaries = tk._collect_views(observe, step)
+            result.data["observation"] = {
+                "step": step,
+                "camera": observe,
+                "images": summaries,
+            }
+        return result
+
+    @tool
+    def submit_painting(self) -> ToolResult:
+        """Submit the current canvas for scoring and end the episode. Call alone."""
+        assert self.toolkit is not None
+        return self.toolkit._primitives.submit_painting()
+
+
 class DualArmBatch(ActionBatch):
     @tool
     def execute_actions(
@@ -396,6 +475,21 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
     variables = variables or {}
     environment = str(variables.get("environment", "libero"))
     prompts = Path(__file__).parent / "prompts"
+    if environment == "robopaint":
+        instructions = (
+            (prompts / "robopaint_general.md").read_text(encoding="utf-8").strip()
+        )
+        return CENTIMETERS.description(
+            instructions.format(
+                steps=variables.get("max_steps_per_attempt", 96),
+                batch=variables.get("max_actions_per_call", PAINT_MAX_WAYPOINTS),
+                reasoning=(
+                    "Reason briefly about your next move from the observed scene."
+                    if variables.get("reasoning", True)
+                    else "Call the next tool directly without reasoning or explanatory text."
+                ),
+            )
+        )
     include_cheatsheet = variables.get("include_orientation_cheatsheet")
     if include_cheatsheet is None:
         include_cheatsheet = get_env_spec(environment).action_kind != "position_only"
@@ -432,7 +526,8 @@ def render_prompts(
     environment: str,
     *,
     reasoning: bool = True,
-    max_actions_per_call: int = 4,
+    max_actions_per_call: int | None = None,
+    max_steps_per_attempt: int = 96,
     include_jaw_mm: bool = False,
     include_orientation_cheatsheet: bool | None = None,
 ) -> tuple[str, str]:
@@ -440,7 +535,8 @@ def render_prompts(
     variables: dict[str, object] = {
         "environment": environment,
         "reasoning": reasoning,
-        "max_actions_per_call": max_actions_per_call,
+        "max_actions_per_call": _action_limit(environment, max_actions_per_call),
+        "max_steps_per_attempt": max_steps_per_attempt,
         "include_jaw_mm": include_jaw_mm,
         "include_orientation_cheatsheet": include_orientation_cheatsheet,
     }
@@ -459,12 +555,31 @@ _ACTION_BATCH_BY_KIND: dict[str, type[ActionBatch]] = {
 def episode_tools(
     toolkit: RLToolkit | None,
     environment: str,
-    max_actions: int = 4,
+    max_actions: int | None = 4,
     perception: RecordedPerception | None = None,
 ) -> list[Tool]:
     """Build the centimetre-normalized tool declarations for ``environment``."""
     spec = get_env_spec(environment)
+    max_actions = _action_limit(environment, max_actions)
     owner = RecordedPerception if perception is None else perception
+    if environment == "robopaint":
+        paint = PaintBatch(toolkit)
+        batch = paint.execute_actions
+        schema = batch.input_schema
+        schema["properties"]["actions"]["maxItems"] = max_actions
+        batch = replace(
+            batch,
+            _input_schema=schema,
+            description=batch.description.replace("1..K", f"1..{max_actions}"),
+        )
+        view = replace(
+            owner.view_env,
+            description="Read the latest RGB from overhead, side, or all cameras, with image height and width. This costs zero native actions.",
+        )
+        declarations = [view, batch, paint.submit_painting]
+        return [
+            publish_tool_schema(decl, cameras=spec.cameras) for decl in declarations
+        ]
     profile = getattr(primitive_owner(environment), "tool_profile", None)
     if profile is not None:
         batch, camera_groups = profile(toolkit, perception)
@@ -520,7 +635,8 @@ class RLToolkit(Toolkit):
         dashboard_events: DashboardEventSink | None = None,
         memory: MemoryManager | None = None,
         image_size: int | None = None,
-        max_actions_per_call: int = 4,
+        max_actions_per_call: int | None = 4,
+        native_image_size: bool = False,
         reasoning: bool = True,
         include_jaw_mm: bool = False,
         sim2real: Any = None,
@@ -529,10 +645,12 @@ class RLToolkit(Toolkit):
         self.environment = environment
         self._env_spec = get_env_spec(environment)
         self.reasoning = reasoning
-        self.max_actions_per_call = max_actions_per_call
+        self.max_actions_per_call = _action_limit(environment, max_actions_per_call)
         resolved_image_size = (
             default_image_size(environment) if image_size is None else int(image_size)
         )
+        if native_image_size:
+            resolved_image_size = None
         self.image_size = resolved_image_size
         self.include_jaw_mm = bool(include_jaw_mm)
         self._last_sent_frame_version: int | None = None
@@ -557,9 +675,7 @@ class RLToolkit(Toolkit):
             **runtime_kwargs,
         )
         if sim2real is not None or sim2real_seed is not None:
-            self._primitives.configure_sim2real(
-                sim2real, episode_seed=sim2real_seed
-            )
+            self._primitives.configure_sim2real(sim2real, episode_seed=sim2real_seed)
         if resolved_image_size is not None and (
             self._env_spec.resize_policy == "always"
             or (
@@ -577,7 +693,7 @@ class RLToolkit(Toolkit):
             episode_tools(
                 self,
                 environment,
-                max_actions_per_call,
+                self.max_actions_per_call,
                 perception=self._primitives,
             )
         )
@@ -604,6 +720,11 @@ class RLToolkit(Toolkit):
             )
             result.data["position_unit"] = "cm"
             self._last_sent_frame_version = current_version
+        if self.environment == "robopaint":
+            from robots.rl.envs.robopaint import clean_painting_cm_payload
+
+            result.data = clean_painting_cm_payload(result.data)
+            result.data["position_unit"] = "cm"
         return result
 
     def _robot_state(self) -> dict[str, Any]:
@@ -649,13 +770,19 @@ class RLToolkit(Toolkit):
         self._started = time.perf_counter()
         step = self._primitives.latest_step
         images, summaries = self._collect_views("all", step)
+        opening_items = list(zip(images, summaries, strict=True))
+        if self.environment == "robopaint":
+            reference = self._primitives.env.reference
+            if reference is not None:
+                frame, shape = _painting_reference_view(reference, self.image_size)
+                opening_items.insert(0, (frame, {"camera": "reference", "size": shape}))
         obs = ToolResult(
             data={
                 "task": self._task,
                 "state": {"step": step, **self._robot_state()},
-                "images": summaries,
+                "images": [summary for _, summary in opening_items],
             },
-            images=images,
+            images=[frame for frame, _ in opening_items],
         )
         obs = self._model_feedback(obs)
         self._count_images(obs)
@@ -679,11 +806,14 @@ class RLToolkit(Toolkit):
                     raise ValueError(f"observe must be one of {list(allowed)}")
             validate_relations(name, arguments)
         except (ValueError, TypeError) as exc:
+            hint = argument_hint(
+                name, self.environment, max_actions_per_call=self.max_actions_per_call
+            )
             return ToolResult(
                 data={"error": str(exc)},
                 model_text=(
                     f"Invalid {name} arguments: {exc}. "
-                    f"{argument_hint(name, self.environment)} "
+                    f"{hint} "
                     "No tool executed; correct the arguments and try again."
                 ),
             )

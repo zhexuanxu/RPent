@@ -17,18 +17,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 import yaml
 
-from robots.rl.envs.real_dual_franka import RealDualFrankaRLPrimitives
-from robots.rl.envs.real_franka import RealFrankaRLPrimitives
 from robots.rl.envs.real_franka_common import (
     RobotiqGeometryConfig,
-    SafetyConfig,
     compute_dual_franka_coordinates,
     flange_to_tcp_pose,
     parse_relative_transform,
@@ -48,7 +44,6 @@ from robots.rl.sim2real import (
 from robots.rl.toolkit import RLToolkit, episode_tools, render_prompts
 from rpent.tools import ToolResult
 
-
 # ---------------------------------------------------------------------------
 # Phase A: Unified Resolutions, Prompts, Servo, and Per-Env Bug Fixes
 # ---------------------------------------------------------------------------
@@ -64,13 +59,17 @@ def test_unified_registry_resolutions_and_prompts_have_no_finish_or_typos():
     assert get_env_spec("real_franka").default_image_size == 512
     assert get_env_spec("real_dual_franka").default_image_size == 512
 
-    for env_name in ENV_SPECS:
+    for env_name, spec in ENV_SPECS.items():
         sys_prompt, _ = render_prompts(env_name, include_jaw_mm=True)
         assert "general frame frame" not in sys_prompt
         assert "image size" not in sys_prompt.lower()
-        assert "back_project(mask_id=" in sys_prompt
         tools = episode_tools(None, env_name, max_actions=3)
         tool_names = [t.name for t in tools]
+        if spec.action_kind == "painting":
+            assert "back_project(mask_id=" not in sys_prompt
+            assert "back_project" not in tool_names
+        else:
+            assert "back_project(mask_id=" in sys_prompt
         assert "finish" not in tool_names
         assert "execute_actions" in tool_names
 
@@ -229,7 +228,9 @@ def test_sim2real_perturber_determinism_wrist_cutoff_and_mad_filter():
     )
 
     # Robust MAD point filter strips flying-pixel spikes while preserving clean cluster
-    clean = np.random.default_rng(0).normal(loc=[0.5, 0.1, 0.2], scale=0.004, size=(40, 3))
+    clean = np.random.default_rng(0).normal(
+        loc=[0.5, 0.1, 0.2], scale=0.004, size=(40, 3)
+    )
     spikes = np.array([[0.5, 0.1, 2.5], [0.5, 0.1, -1.0], [3.0, 0.1, 0.2]])
     filtered = filter_robust_points(np.vstack([clean, spikes]), mad_sigma=3.5)
     assert len(filtered) == 40
@@ -351,7 +352,9 @@ def test_robotiq_geometry_and_dual_franka_coordinates():
     np.testing.assert_allclose(back_mat, flange_mat, atol=1e-7)
 
     # Dual-arm mount-midpoint Coordinates from T_right_from_left
-    t_rl = parse_relative_transform({"xyz": [0.0, 0.80, 0.0], "quat_xyzw": [0, 0, 0, 1]})
+    t_rl = parse_relative_transform(
+        {"xyz": [0.0, 0.80, 0.0], "quat_xyzw": [0, 0, 0, 1]}
+    )
     coords = compute_dual_franka_coordinates(t_rl, table_height_in_right_base_m=0.02)
     left_gen = coords.points(t_rl[:3, 3])
     right_gen = coords.points(np.zeros(3))
@@ -362,7 +365,6 @@ def test_robotiq_geometry_and_dual_franka_coordinates():
 
 def test_real_franka_single_and_dual_mock_end_to_end():
     from tools.rl.run_real_franka import (
-        _DryRunMockFrankaEnv,
         build_toolkit_from_config,
     )
     from tools.rl.verify_real_franka_calib import verify_config
@@ -394,7 +396,10 @@ def test_real_franka_single_and_dual_mock_end_to_end():
     assert "jaw_mm" in init.data["state"]
 
     # Binary gripper mode returns partial/binary_gripper for intermediate opening
-    single_binary_cfg = {**single_cfg, "robotiq": {**single_cfg["robotiq"], "gripper_mode": "binary"}}
+    single_binary_cfg = {
+        **single_cfg,
+        "robotiq": {**single_cfg["robotiq"], "gripper_mode": "binary"},
+    }
     tk_bin = build_toolkit_from_config(
         single_binary_cfg, task="binary test", dry_run=True, confirm_override=False
     )

@@ -143,8 +143,9 @@ class CameraCapture:
                     self._annotated_png = encode_png(self.annotated_rgb)
             return self._annotated_png
         if self.annotated_rgb is None:
-            from PIL import Image
             import io
+
+            from PIL import Image
 
             with Image.open(io.BytesIO(self.raw_png())) as pil:
                 height, width = display_shape
@@ -186,6 +187,8 @@ class StepSnapshot:
 class RecordedPerception:
     """Base class for all simulator adapters with lazy in-memory RGB-D queries."""
 
+    has_depth = True
+    retain_latest_view_only = False
     cameras: tuple[str, ...]
     display_size: int | None = None
     defer_unrecorded_capture = False
@@ -308,10 +311,14 @@ class RecordedPerception:
         scale = self.display_size / max(native_shape)
         return max(1, round(height * scale)), max(1, round(width * scale))
 
-    def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    def capture(
+        self, camera: str
+    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
         raise NotImplementedError
 
-    def capture_all(self) -> dict[str, tuple[np.ndarray, np.ndarray, dict[str, Any]]]:
+    def capture_all(
+        self,
+    ) -> dict[str, tuple[np.ndarray, np.ndarray | None, dict[str, Any]]]:
         return {camera: self.capture(camera) for camera in self.cameras}
 
     def annotate(
@@ -341,7 +348,7 @@ class RecordedPerception:
         self,
         camera: str,
         raw_rgb: np.ndarray,
-        world_or_depth: np.ndarray,
+        world_or_depth: np.ndarray | None,
         calibration: dict[str, Any],
         state: dict[str, Any],
         *,
@@ -354,9 +361,15 @@ class RecordedPerception:
             )
         raw = np.asarray(raw_rgb, dtype=np.uint8)
         annotated = self.annotate(raw, calibration, state)
-        annotated_arr = raw if annotated is raw else np.asarray(annotated, dtype=np.uint8)
-        geo = np.asarray(world_or_depth, dtype=np.float32)
-        if geo.ndim == 2:
+        annotated_arr = (
+            raw if annotated is raw else np.asarray(annotated, dtype=np.uint8)
+        )
+        geo = (
+            np.asarray(world_or_depth, dtype=np.float32)
+            if world_or_depth is not None
+            else None
+        )
+        if geo is not None and geo.ndim == 2:
             return CameraCapture(
                 raw_rgb=raw,
                 annotated_rgb=annotated_arr,
@@ -428,11 +441,14 @@ class RecordedPerception:
             if self.defer_unrecorded_capture and not self.record_artifacts
             else self._capture_views(state, step_idx=step_idx)
         )
-        if self.record_artifacts and self.cameras:
+        if self.record_artifacts and self.cameras and not self.retain_latest_view_only:
             ann = captures[self.cameras[0]].annotated_rgb
             if ann is not None:
                 self.frames.append(ann)
 
+        if self.retain_latest_view_only and self._steps:
+            self._steps[-1].cameras.clear()
+            self._masks.clear()
         self._steps.append(
             StepSnapshot(
                 step_idx=step_idx,
@@ -469,9 +485,10 @@ class RecordedPerception:
                     self._state.save(f"{camera}_raw.png", cap.raw_rgb, step=step)
                 if cap.annotated_rgb is not None:
                     self._state.save(f"{camera}.png", cap.annotated_rgb, step=step)
-                self._state.save(
-                    f"{camera}_world.npz", cap.materialize_world(), step=step
-                )
+                if cap.depth_shape != (0, 0):
+                    self._state.save(
+                        f"{camera}_world.npz", cap.materialize_world(), step=step
+                    )
                 self._state.save(
                     f"{camera}_calibration.json", cap.calibration, step=step
                 )
@@ -490,7 +507,11 @@ class RecordedPerception:
             keep = (low <= points[:, 2]) & (points[:, 2] <= high)
             points = points[keep]
         s2r = getattr(self, "_sim2real_cfg", None)
-        if s2r is not None and s2r.robust_point_filter and len(points) >= MIN_REGION_POINTS:
+        if (
+            s2r is not None
+            and s2r.robust_point_filter
+            and len(points) >= MIN_REGION_POINTS
+        ):
             points = filter_robust_points(
                 points, mad_sigma=s2r.mad_sigma, min_keep=MIN_REGION_POINTS
             )
@@ -642,7 +663,7 @@ class RecordedPerception:
             if not _inside(point, displayed):
                 return _error("point outside the image", **metadata)
             point = map_pixel(point, displayed, native_shape)
-        if cap.depth_shape != native_shape:
+        if self.has_depth and cap.depth_shape != native_shape:
             raise ValueError("recorded image and depth dimensions differ")
         try:
             segmentation = self._sam3.segment(
@@ -692,6 +713,8 @@ class RecordedPerception:
         data["box"] = (
             None if native_box is None else map_box(native_box, native_shape, displayed)
         )
+        if not self.has_depth:
+            return ToolResult(data={**data, "geometry_unavailable": "RGB-only camera"})
         s2r = getattr(self, "_sim2real_cfg", None)
         query_mask = (
             erode_mask(mask, s2r.mask_erode_px)
@@ -751,6 +774,8 @@ class RecordedPerception:
             )
         except ValueError as exc:
             return _error(str(exc))
+        if not self.has_depth:
+            return _error("Camera has no depth", **metadata)
         if cap.depth_shape != native_shape:
             raise ValueError("recorded image and depth dimensions differ")
 

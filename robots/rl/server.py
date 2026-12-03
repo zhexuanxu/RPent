@@ -59,6 +59,12 @@ from robots.rl.pool import (  # noqa: F401 - backwards-compatible re-exports
     is_oom_or_crash_error,
 )
 from robots.rl.pool.manager import _DEFAULT_VRAM_POLICY_GB  # noqa: F401
+from robots.rl.pool.worker import (
+    DEFAULT_PORT_BASE,
+    DEFAULT_PORT_STRIDE,
+    DEFAULT_REWARD_TIMEOUT_S,
+    require_reward_endpoint,
+)
 from robots.rl.protocol.wire import (  # noqa: F401
     BINARY_EXECUTE_MEDIA_TYPE,
     pack_execute_response,
@@ -76,6 +82,27 @@ def _raise_nofile_limit(target: int = 1048576) -> None:
             resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
     except (OSError, ValueError):
         pass
+
+
+def _add_robopaint_worker_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--port-base",
+        type=int,
+        default=DEFAULT_PORT_BASE,
+        help="Start of the RoboPaint Unity port ranges",
+    )
+    parser.add_argument(
+        "--port-stride",
+        type=int,
+        default=DEFAULT_PORT_STRIDE,
+        help="Number of Unity ports reserved per RoboPaint worker",
+    )
+    parser.add_argument(
+        "--reward-endpoint", default=None, help="RoboPaint reward service URL"
+    )
+    parser.add_argument(
+        "--reward-timeout-s", type=float, default=DEFAULT_REWARD_TIMEOUT_S
+    )
 
 
 def main() -> None:
@@ -108,11 +135,10 @@ def main() -> None:
     p_serve.add_argument("--open-vram-wait-timeout-s", type=float, default=15.0)
     p_serve.add_argument("--open-oom-retries", type=int, default=3)
     p_serve.add_argument("--open-oom-backoff-s", type=float, default=3.0)
-    p_serve.add_argument(
-        "--render-quality", choices=("high", "fast"), default=None
-    )
+    p_serve.add_argument("--render-quality", choices=("high", "fast"), default=None)
     p_serve.add_argument("--slots-per-worker", type=int, default=1)
     p_serve.add_argument("--log-dir", type=Path, default=None)
+    _add_robopaint_worker_options(p_serve)
 
     p_router = sub.add_parser(
         "router", help="Run a multi-host SimPoolRouter over remote SimPoolManagers"
@@ -134,12 +160,17 @@ def main() -> None:
     p_worker.add_argument("--curobo-endpoint", default=None)
     p_worker.add_argument("--assets-path", default=None)
     p_worker.add_argument("--libero-type", default=None)
-    p_worker.add_argument(
-        "--render-quality", choices=("high", "fast"), default=None
-    )
+    p_worker.add_argument("--render-quality", choices=("high", "fast"), default=None)
     p_worker.add_argument("--slots-per-worker", type=int, default=1)
+    p_worker.add_argument("--port-slot", type=int, default=0)
+    _add_robopaint_worker_options(p_worker)
 
     args = parser.parse_args()
+    if args.env == "robopaint" and args.mode != "router":
+        try:
+            args.reward_endpoint = require_reward_endpoint(args.reward_endpoint)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.mode == "worker":
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         _run_worker(args)
@@ -189,6 +220,10 @@ def main() -> None:
         render_quality=args.render_quality,
         slots_per_worker=args.slots_per_worker,
         log_dir=args.log_dir,
+        port_base=args.port_base,
+        port_stride=args.port_stride,
+        reward_endpoint=args.reward_endpoint,
+        reward_timeout_s=args.reward_timeout_s,
     )
     app = create_app(manager)
     uvicorn.run(

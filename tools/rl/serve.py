@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Launch and supervise SAM3 + Sam3Pool + warm simulator pools & routers from YAML."""
+"""Launch and supervise SAM3, reward scoring, warm simulator pools, and routers from YAML."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -132,7 +133,9 @@ def _build_sim_cmd(
     sim_host = str(sim_cfg.get("host", default_host))
     port = int(sim_cfg["port"])
     sim_py = str(sim_cfg.get("python", sys.executable))
-    endpoint = sim_cfg.get("sam3_endpoint", sam3_pool_url)
+    endpoint = sim_cfg.get(
+        "sam3_endpoint", None if sim_name == "robopaint" else sam3_pool_url
+    )
     curobo_ep = sim_cfg.get(
         "curobo_endpoints", curobo_endpoints if sim_name == "robotwin" else None
     )
@@ -180,11 +183,86 @@ def _build_sim_cmd(
         ("open_oom_backoff_s", "--open-oom-backoff-s"),
         ("render_quality", "--render-quality"),
         ("slots_per_worker", "--slots-per-worker"),
+        ("port_base", "--port-base"),
+        ("port_stride", "--port-stride"),
+        ("reward_endpoint", "--reward-endpoint"),
+        ("reward_timeout_s", "--reward-timeout-s"),
     ):
         if sim_cfg.get(yaml_key) is not None:
             cmd.extend([flag, str(sim_cfg[yaml_key])])
     health_host = "127.0.0.1" if sim_host == "0.0.0.0" else sim_host
     return cmd, f"http://{health_host}:{port}"
+
+
+def _configure_robopaint(sim_cfg: dict[str, Any], sim_env: dict[str, str]) -> None:
+    gpus = list(dict.fromkeys(str(gpu) for gpu in (sim_cfg.get("gpus") or [])))
+    if not gpus:
+        raise ValueError("RoboPaint service requires GPU ordinals in gpus")
+    if displays := sim_cfg.get("displays"):
+        mapping = {
+            str(gpu): str(display) for gpu, display in displays.items() if display
+        }
+    elif (display_base := sim_cfg.get("display_base")) is not None:
+        mapping = {gpu: f":{int(display_base) + int(gpu)}" for gpu in gpus}
+    elif len(gpus) == 1:
+        display = (
+            sim_cfg.get("display") or sim_env.get("DISPLAY") or os.getenv("DISPLAY")
+        )
+        mapping = {gpus[0]: str(display)} if display else {}
+    else:
+        mapping = {}
+    if missing := set(gpus).difference(mapping):
+        raise ValueError(
+            f"RoboPaint service requires an Xorg display for GPU ordinals {sorted(missing)}"
+        )
+    if len({mapping[gpu] for gpu in gpus}) != len(gpus):
+        raise ValueError("RoboPaint GPUs must use distinct Xorg displays")
+    sim_env["ROBOPAINT_GPU_DISPLAYS"] = json.dumps(mapping)
+    if assets := sim_cfg.get("assets_path"):
+        player = Path(assets).resolve() / "AgentArk.x86_64"
+        if not player.is_file():
+            raise ValueError(f"RoboPaint Unity player is missing at {player}")
+        sim_env["AGENTARK_ENV_PATH"] = str(player)
+
+
+def _build_reward_cmd(
+    cfg: dict[str, Any], default_host: str, common_env: dict[str, str]
+) -> tuple[list[str], dict[str, str], str]:
+    host = str(cfg.get("host", default_host))
+    port = int(cfg["port"])
+    gpu = str(cfg["gpu"])
+    if not (gpu.isdecimal() or (gpu.startswith("GPU-") and "," not in gpu)):
+        raise ValueError(
+            "RoboPaint reward requires one dedicated CUDA GPU ordinal or UUID"
+        )
+    env = {
+        **common_env,
+        **{str(key): str(value) for key, value in (cfg.get("env") or {}).items()},
+        "CUDA_VISIBLE_DEVICES": gpu,
+    }
+    cmd = [
+        str(cfg.get("python", sys.executable)),
+        "-m",
+        "robots.rl.reward.server",
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--device",
+        "cuda:0",
+    ]
+    for key, flag in (
+        ("dino_model", "--dino-model"),
+        ("siglip_model", "--siglip-model"),
+        ("concurrency", "--concurrency"),
+        ("max_pending", "--max-pending"),
+    ):
+        if cfg.get(key) is not None:
+            cmd.extend([flag, str(cfg[key])])
+    if cfg.get("local_files_only"):
+        cmd.append("--local-files-only")
+    health_host = "127.0.0.1" if host == "0.0.0.0" else host
+    return cmd, env, f"http://{health_host}:{port}"
 
 
 def main() -> None:
@@ -194,7 +272,7 @@ def main() -> None:
     parser.add_argument(
         "--only",
         default=None,
-        help="Optional comma-separated subset of simulators from YAML to launch",
+        help="Optional comma-separated subset of simulators or robopaint_reward to launch",
     )
     args = parser.parse_args()
     logging.basicConfig(
@@ -329,9 +407,8 @@ def main() -> None:
 
         # 1b. Start per-GPU shared CuRobo motion planning servers for RoboTwin (optional)
         curobo_endpoints_spec: str | None = cfg.get("curobo_endpoints")
-        want_robotwin = (
-            "robotwin" in (cfg.get("simulators") or {})
-            and (only_sims is None or "robotwin" in only_sims)
+        want_robotwin = "robotwin" in (cfg.get("simulators") or {}) and (
+            only_sims is None or "robotwin" in only_sims
         )
         if cfg.get("curobo") and want_robotwin:
             curobo_cfg = cfg["curobo"]
@@ -371,7 +448,9 @@ def main() -> None:
                 ]
                 if curobo_cfg.get("assets_path"):
                     curobo_cmd.extend(["--assets-path", str(curobo_cfg["assets_path"])])
-                procs.append((svc_name, _spawn(svc_name, curobo_cmd, log_dir, curobo_env)))
+                procs.append(
+                    (svc_name, _spawn(svc_name, curobo_cmd, log_dir, curobo_env))
+                )
                 restartable_specs[svc_name] = (curobo_cmd, curobo_env, url, "rpc")
             for url in curobo_urls:
                 client = make_rpc_client(url)
@@ -384,6 +463,31 @@ def main() -> None:
                 curobo_endpoints_spec,
             )
 
+        # 1c. Start RoboPaint reward service (optional)
+        reward_url = None
+        reward_cfg = cfg.get("robopaint_reward")
+        if reward_cfg and (
+            only_sims is None or {"robopaint", "robopaint_reward"} & only_sims
+        ):
+            reward_cmd, reward_env, reward_url = _build_reward_cmd(
+                reward_cfg, host, common_env
+            )
+            service_name = "robopaint_reward"
+            proc = _spawn(service_name, reward_cmd, log_dir, reward_env)
+            procs.append((service_name, proc))
+            restartable_specs[service_name] = (
+                reward_cmd,
+                reward_env,
+                reward_url,
+                "http",
+            )
+            status = _wait_http_health(
+                reward_url,
+                proc,
+                timeout_s=float(reward_cfg.get("startup_timeout_s", 600.0)),
+            )
+            logger.info("RoboPaint reward service ready at %s: %s", reward_url, status)
+
         # 2. Start warm simulator pools (optional on router-only nodes)
         sim_procs: list[tuple[str, str, subprocess.Popen]] = []
         for sim_name, sim_cfg in (cfg.get("simulators") or {}).items():
@@ -393,6 +497,10 @@ def main() -> None:
                 **common_env,
                 **{str(k): str(v) for k, v in (sim_cfg.get("env") or {}).items()},
             }
+            if sim_name == "robopaint":
+                _configure_robopaint(sim_cfg, sim_env)
+                if reward_url is not None:
+                    sim_cfg = {"reward_endpoint": reward_url, **sim_cfg}
             cmd, url = _build_sim_cmd(
                 sim_name,
                 sim_cfg,

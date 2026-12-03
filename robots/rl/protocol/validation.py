@@ -18,6 +18,9 @@ from __future__ import annotations
 
 from typing import Any
 
+PAINT_MAX_WAYPOINTS = 32
+
+
 # Environment -> action_kind used to route execute_actions argument hints without
 # importing simulator or pydantic dependencies.
 _ENV_ACTION_KIND: dict[str, str] = {
@@ -56,8 +59,24 @@ def validate_relations(name: str, arguments: dict[str, Any]) -> None:
             raise ValueError(f"{z_key} must be [low,high] with low <= high")
 
 
-def argument_hint(name: str, environment: str = "libero") -> str:
+def argument_hint(
+    name: str, environment: str = "libero", *, max_actions_per_call: int | None = None
+) -> str:
     """Short actionable model feedback on invalid tool arguments."""
+    if environment == "robopaint":
+        if name == "execute_actions":
+            limit = max_actions_per_call or PAINT_MAX_WAYPOINTS
+            return (
+                f"Supply 1..{limit} move_to waypoints in actions. Each xyz must be three "
+                "finite numbers in centimetres within the reachable workspace. "
+                "Optional orientation_rpy must be three finite numbers in radians. "
+                "Optional duration_s must be 0.08..20 s per waypoint and <=20 s in total. "
+                "Set observe to none, side, overhead, or all."
+            )
+        if name == "submit_painting":
+            return "Call submit_painting alone with empty arguments ({})."
+        if name == "view_env":
+            return "Supply optional camera ('all', 'overhead', or 'side')."
     if name == "execute_actions":
         kind = _ENV_ACTION_KIND.get(environment, "single_arm")
         if kind == "dynamic":

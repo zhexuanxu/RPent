@@ -80,6 +80,15 @@ test = [
     "pytest",
     "pytest-timeout",
     "gymnasium",
+    "python-multipart==0.0.32; python_version < '3.11'",
+    "python-multipart==0.0.33; python_version >= '3.11'",
+]
+robopaint-reward = [
+    "pillow>=10",
+    "python-multipart==0.0.33",
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "transformers==4.57.6",
 ]
 rlinf = [
     "rlinf @ git+https://github.com/RLinf/RLinf.git@release/v0.4",
@@ -209,6 +218,34 @@ prerelease = "allow"
 # Each robot extra pulls a separately pinned VLA runtime whose Torch,
 # Transformers, Tokenizers, or Diffusers versions are mutually incompatible.
 conflicts = [
+    [
+        { extra = "robopaint-reward" },
+        { extra = "flywheel" },
+    ],
+    [
+        { extra = "robopaint-reward" },
+        { extra = "franka" },
+    ],
+    [
+        { extra = "robopaint-reward" },
+        { extra = "libero" },
+    ],
+    [
+        { extra = "robopaint-reward" },
+        { extra = "libero-pro" },
+    ],
+    [
+        { extra = "robopaint-reward" },
+        { extra = "robodojo" },
+    ],
+    [
+        { extra = "robopaint-reward" },
+        { extra = "robolab" },
+    ],
+    [
+        { extra = "robopaint-reward" },
+        { extra = "robotwin" },
+    ],
     [
         { extra = "robolab" },
         { extra = "robotwin" },

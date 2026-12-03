@@ -18,15 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 
 from robots.rl.pool.manager import SimPoolManager
 from robots.rl.pool.router import SimPoolRouter, _wants_binary
 from robots.rl.pool.vram import SimPoolCapacityError
+from robots.rl.pool.worker import WorkerInfrastructureError
 from robots.rl.protocol.wire import BINARY_EXECUTE_MEDIA_TYPE, pack_execute_response
 
 
@@ -35,12 +37,23 @@ class OpenRequest(BaseModel):
     cohort_id: str | None = None
     max_episode_steps: int = 10000
     image_size: int | None = None
-    max_actions_per_call: int = 4
+    max_actions_per_call: PositiveInt | None = 4
+    native_image_size: bool = False
     reasoning: bool = True
     include_jaw_mm: bool = False
     record_artifacts: bool = False
     output_dir: str | None = None
     sim2real: dict[str, Any] | None = None
+
+
+def _open_payload(req: OpenRequest, environment: str) -> dict[str, Any]:
+    payload = req.model_dump()
+    if (
+        environment == "robopaint"
+        and "max_actions_per_call" not in req.model_fields_set
+    ):
+        payload["max_actions_per_call"] = None
+    return payload
 
 
 class ExecuteRequest(BaseModel):
@@ -57,6 +70,20 @@ def _encode_image_response(result: dict[str, Any], accept: str) -> Any:
         )
     result["images_b64"] = [base64.b64encode(img).decode("ascii") for img in images]
     return result
+
+
+def _worker_error(exc: WorkerInfrastructureError) -> HTTPException:
+    return HTTPException(status_code=503 if exc.retryable else 422, detail=exc.detail)
+
+
+def _capacity_error(exc: SimPoolCapacityError, environment: str) -> HTTPException:
+    detail = str(exc)
+    if environment == "robopaint":
+        return HTTPException(
+            status_code=503,
+            detail={"kind": "sim_pool_capacity", "message": detail, "retryable": True},
+        )
+    return HTTPException(status_code=503, detail=detail)
 
 
 def _register_common_routes(
@@ -92,8 +119,8 @@ def _register_common_routes(
 def create_app(manager: SimPoolManager) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        await manager.start()
         try:
+            await manager.start()
             yield
         finally:
             await manager.shutdown()
@@ -125,14 +152,16 @@ def create_app(manager: SimPoolManager) -> FastAPI:
                 pass
         try:
             result = await manager.open_session(
-                req.model_dump(),
+                _open_payload(req, manager.environment),
                 is_disconnected=request.is_disconnected,
                 acquire_timeout_s=acquire_timeout_s,
             )
         except asyncio.CancelledError:
             raise HTTPException(status_code=499, detail="Client disconnected")
+        except WorkerInfrastructureError as exc:
+            raise _worker_error(exc) from exc
         except SimPoolCapacityError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _capacity_error(exc, manager.environment) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return _encode_image_response(result, request.headers.get("accept", ""))
@@ -141,10 +170,14 @@ def create_app(manager: SimPoolManager) -> FastAPI:
     async def execute(session_id: str, req: ExecuteRequest, request: Request):
         try:
             result = await manager.execute(session_id, req.name, req.arguments)
+        except asyncio.CancelledError as exc:
+            raise HTTPException(status_code=499, detail=str(exc)) from exc
+        except WorkerInfrastructureError as exc:
+            raise _worker_error(exc) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SimPoolCapacityError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _capacity_error(exc, manager.environment) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return _encode_image_response(result, request.headers.get("accept", ""))
@@ -176,11 +209,28 @@ def create_router_app(router: SimPoolRouter) -> FastAPI:
 
     @app.post("/sessions/open")
     async def open_session(req: OpenRequest, request: Request):
-        return await router.open_session(
-            req.model_dump(),
-            is_disconnected=request.is_disconnected,
-            accept=request.headers.get("accept", ""),
-        )
+        try:
+            return await router.open_session(
+                _open_payload(req, router.environment),
+                is_disconnected=request.is_disconnected,
+                accept=request.headers.get("accept", ""),
+            )
+        except HTTPException as exc:
+            # The router wraps the upstream response body as exception detail.
+            if isinstance(exc.detail, str):
+                try:
+                    upstream = json.loads(exc.detail)
+                except ValueError:
+                    pass
+                else:
+                    detail = (
+                        upstream.get("detail") if isinstance(upstream, dict) else None
+                    )
+                    if isinstance(detail, dict) and isinstance(
+                        detail.get("retryable"), bool
+                    ):
+                        raise HTTPException(exc.status_code, detail=detail) from exc
+            raise
 
     @app.post("/sessions/{session_id}/execute")
     async def execute(session_id: str, request: Request):

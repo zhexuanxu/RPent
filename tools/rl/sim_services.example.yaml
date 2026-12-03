@@ -26,6 +26,19 @@ sam3:
   backend_base_port: 28500
   pool_port: 28510
 
+# Optional RoboPaint scorer. Reserve the assigned GPU for scoring and keep it
+# outside the RLinf training GPU allocation. For this setup, free GPU 7 from SAM3
+# and other simulator services before enabling this section.
+# robopaint_reward:
+#   python: /path/to/envs/robopaint-reward/bin/python
+#   port: 28569
+#   gpu: 7
+#   dino_model: /path/to/models/dinov2-base
+#   siglip_model: /path/to/models/siglip-so400m-patch14-384
+#   local_files_only: true
+#   concurrency: 1
+#   max_pending: 8
+
 simulators:
   libero:
     python: /path/to/envs/libero/bin/python
@@ -101,3 +114,23 @@ simulators:
   #   env:
   #     MUJOCO_GL: egl
   #     PYOPENGL_PLATFORM: egl
+
+  # robopaint:
+  #   python: /path/to/envs/robopaint/bin/python
+  #   port: 28566
+  #   gpus: [4]
+  #   # Start a private Xorg server bound to GPU 4 before launching the pool.
+  #   display: ":104"
+  #   # Match the RLinf two-episode validation config.
+  #   workers: 2
+  #   max_episodes_per_worker: 6
+  #   sleepable: true
+  #   assets_path: /path/to/assets/robopaint/runtime
+  #   sam3_endpoint: null
+  #   port_base: 29000
+  #   port_stride: 16
+  #   reward_timeout_s: 20
+  #   # Supply reward_endpoint when scoring runs on a separate host.
+  #   # reward_endpoint: http://reward-host:28569
+  #   env:
+  #     ROBOPAINT_DATASET_ROOT: /path/to/assets/robopaint/dataset

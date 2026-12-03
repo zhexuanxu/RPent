@@ -257,7 +257,7 @@ def _load_completed_episodes(
                 data = json.loads(marker_path.read_text(encoding="utf-8"))
                 out = data.get("outcome") if save_trajectory else data
                 out = out or {}
-                completed[key] = {
+                record = {
                     "episode_key": key,
                     "query_id": data.get("query_id") or out.get("query_id"),
                     "environment": data.get("environment") or out.get("environment"),
@@ -272,6 +272,11 @@ def _load_completed_episodes(
                         else None
                     ),
                 }
+                # Continuous-score fields survive --resume on this path too.
+                for field in ("reward", "canvas_sha256"):
+                    if field in out:
+                        record[field] = out[field]
+                completed[key] = record
             except Exception:
                 continue
     return completed

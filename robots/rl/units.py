@@ -26,7 +26,11 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ConfigDict, create_model
 
 from robots.rl.envs.registry import CAMERAS, DEFAULT_IMAGE_SIZE
-from robots.rl.protocol.validation import argument_hint, validate_relations
+from robots.rl.protocol.validation import (
+    PAINT_MAX_WAYPOINTS,
+    argument_hint,
+    validate_relations,
+)
 
 if TYPE_CHECKING:
     from rpent.tools import Tool
@@ -353,6 +357,7 @@ __all__ = [
     "Centimeters",
     "DEFAULT_IMAGE_SIZE",
     "EPISODE_CONTRACT_VERSION",
+    "PAINT_MAX_WAYPOINTS",
     "argument_hint",
     "complete_schema_alternatives",
     "coordinate_definition",

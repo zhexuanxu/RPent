@@ -413,7 +413,12 @@ def test_harness_v2_f1_f2_f3_f5_toolkit_across_all_envs(monkeypatch):
         "robotwin": ((480, 640), (384, 512), True, {"left": 22.4, "right": 58.1}),
         "robodojo": ((480, 640), (384, 512), True, {"left": 18.0, "right": 88.0}),
         "real_franka": ((480, 640), (384, 512), False, 52.0),
-        "real_dual_franka": ((480, 640), (384, 512), True, {"left": 40.0, "right": 60.0}),
+        "real_dual_franka": (
+            (480, 640),
+            (384, 512),
+            True,
+            {"left": 40.0, "right": 60.0},
+        ),
     }
 
     for env_name, (native_hw, expected_hw, is_dual, expected_jaw) in env_specs.items():
@@ -1416,8 +1421,19 @@ def test_no_finish_tool_and_ironclad_completion_prompt_across_all_envs():
     from robots.rl.envs.registry import ENV_SPECS
     from robots.rl.toolkit import episode_tools, openai_tool_schemas, render_prompts
 
-    for env_name in ENV_SPECS:
+    for env_name, spec in ENV_SPECS.items():
         sys_prompt, _ = render_prompts(env_name, include_jaw_mm=True)
+        if spec.action_kind == "painting":
+            assert "Call `submit_painting` by itself" in sys_prompt
+            painting_names = [
+                "view_env",
+                "execute_actions",
+                "submit_painting",
+            ]
+            assert [
+                tool.name for tool in episode_tools(None, env_name)
+            ] == painting_names
+            continue
         assert "A final reply ends an unfinished task." not in sys_prompt
         assert "NEVER stop calling tools" in sys_prompt
         assert "has NOT yet met the native success criteria" in sys_prompt
@@ -1624,10 +1640,17 @@ def test_prompt_optimizations_and_deduplication_across_all_envs():
         "maniskill",
     )
 
-    for env_name in ENV_SPECS:
+    for env_name, spec in ENV_SPECS.items():
         sys_prompt, _ = render_prompts(env_name, reasoning=True, include_jaw_mm=True)
         # P0: no stale 500-step hardcoding anywhere
         assert "500 native steps" not in sys_prompt
+        if spec.action_kind == "painting":
+            assert "near the opening pose, +X points upper left" in sys_prompt
+            assert "Call `submit_painting` by itself" in sys_prompt
+            no_reasoning, _ = render_prompts(env_name, reasoning=False)
+            assert "Call the next tool directly" in no_reasoning
+            assert "Action interface:" not in sys_prompt
+            continue
         # P0: anti-truncation constraint against lengthy derivations
         assert "Keep thinking concise and act-then-observe." in sys_prompt
         assert (

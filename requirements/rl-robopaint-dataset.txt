@@ -1,0 +1,5 @@
+# Install into a separate dataset-building environment alongside .[robopaint-reward].
+# Stage 2 SVG rendering also needs the system Cairo library (libcairo2 on Debian/Ubuntu).
+cairosvg==2.8.2
+pillow==13.0.0
+sentencepiece==0.2.1

@@ -346,7 +346,9 @@ def validate_tool_calls(
             raise ValueError(f"{location or name}: {error.message}")
         validate_relations(name, arguments)
     except (AssertionError, ValueError, TypeError, IndexError) as exc:
-        hint = argument_hint(name, environment)
+        properties = tool_schemas[name].get("properties", {})
+        limit = properties.get("actions", {}).get("maxItems")
+        hint = argument_hint(name, environment, max_actions_per_call=limit)
         return (
             "tool_arguments",
             f"Invalid tool arguments: {exc}. {hint} No tool executed.",

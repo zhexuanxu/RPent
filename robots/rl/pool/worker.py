@@ -38,11 +38,47 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from robots.rl.envs.registry import all_env_names, get_env_spec
 from rpent.utils.logging import get_logger
 
 logger = get_logger("rl_sim_pool")
+DEFAULT_PORT_BASE = 29000
+DEFAULT_PORT_STRIDE = 16
+DEFAULT_REWARD_TIMEOUT_S = 20.0
+
+
+class WorkerInfrastructureError(RuntimeError):
+    """A worker RPC failure whose retry classification must survive HTTP transport."""
+
+    def __init__(self, detail: dict[str, Any]) -> None:
+        super().__init__(detail["message"])
+        self.detail = detail
+        self.retryable = detail["retryable"]
+
+
+def require_reward_endpoint(endpoint: str | None) -> str:
+    """Validate the HTTP base URL required by production RoboPaint workers."""
+    if not endpoint or not (url := endpoint.strip()):
+        raise ValueError(
+            "RoboPaint requires --reward-endpoint for native terminal scoring"
+        )
+    try:
+        parsed = urlsplit(url)
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError("port must be in [1, 65535]")
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("expected an HTTP(S) base URL without a query or fragment")
+    except ValueError as exc:
+        raise ValueError(f"Invalid RoboPaint --reward-endpoint: {exc}") from exc
+    return url
+
 
 _LIBC: Any = None
 
@@ -139,6 +175,10 @@ def _configure_worker_gpu(environment: str, gpu: int | None) -> None:
         configure_egl_device(gpu)
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        if environment == "robopaint" and (
+            displays := os.getenv("ROBOPAINT_GPU_DISPLAYS")
+        ):
+            os.environ["DISPLAY"] = json.loads(displays)[str(gpu)]
 
 
 def _preload_simulator(environment: str, assets_path: str | None) -> None:
@@ -174,6 +214,11 @@ class _WorkerSessionHost:
         *,
         render_quality: str | None = None,
         slots_per_worker: int = 1,
+        port_base: int = DEFAULT_PORT_BASE,
+        port_slot: int = 0,
+        port_stride: int = DEFAULT_PORT_STRIDE,
+        reward_endpoint: str | None = None,
+        reward_timeout_s: float = DEFAULT_REWARD_TIMEOUT_S,
     ) -> None:
         self.environment = environment
         self.sam3_endpoint = sam3_endpoint
@@ -182,16 +227,21 @@ class _WorkerSessionHost:
         self.libero_type = libero_type
         self.gpu = gpu
         resolved_quality = (
-            render_quality
-            or os.environ.get("RPENT_RENDER_QUALITY")
-            or "fast"
-        ).strip().lower()
+            (render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast")
+            .strip()
+            .lower()
+        )
         if resolved_quality not in ("high", "fast"):
             raise ValueError(
                 f"Invalid render_quality={resolved_quality!r}; expected 'high' or 'fast'"
             )
         self.render_quality = resolved_quality
         self.slots_per_worker = max(1, int(slots_per_worker))
+        self.port_base = port_base
+        self.port_slot = port_slot
+        self.port_stride = port_stride
+        self.reward_endpoint = reward_endpoint
+        self.reward_timeout_s = reward_timeout_s
         self._spec = get_env_spec(environment)
         self._backend = self._spec.backend_cls()
         self._sam3 = None
@@ -208,6 +258,7 @@ class _WorkerSessionHost:
 
         if _rpent_logging._output_dir is None:
             _rpent_logging._output_dir = Path(tempfile.gettempdir())
+        self._task_context: dict[str, str] = {}
 
     def start(self, *, scratch_dir: Path | None = None) -> None:
         """Start any runtime owned for the lifetime of this worker."""
@@ -305,21 +356,34 @@ class _WorkerSessionHost:
         elif sid in self._sessions:
             self.close(session_id=sid)
 
-        from robots.rl.toolkit import RLToolkit, openai_tool_schemas, render_prompts
+        from robots.rl.toolkit import (
+            RLToolkit,
+            _action_limit,
+            openai_tool_schemas,
+            render_prompts,
+        )
 
         task = dict(req["task"])
+        self._task_context = {
+            key: str(task[key])
+            for key in ("task_name", "dataset_version")
+            if key in task
+        }
         max_episode_steps = int(req.get("max_episode_steps", 10000))
-        max_actions = int(req.get("max_actions_per_call", 4))
+        max_actions = _action_limit(self.environment, req.get("max_actions_per_call"))
         raw_image_size = req.get("image_size")
         image_size = None if raw_image_size is None else int(raw_image_size)
         reasoning = bool(req.get("reasoning", True))
         include_jaw_mm = bool(req.get("include_jaw_mm", False))
         record_artifacts = bool(req.get("record_artifacts", False))
         output_dir = req.get("output_dir")
-        if record_artifacts and output_dir:
+        if self.environment == "robopaint" or (record_artifacts and output_dir):
             from rpent.utils.logging import init_output_dir
 
-            init_output_dir(output_dir)
+            init_output_dir(
+                output_dir or tempfile.gettempdir(),
+                file_log=self.environment != "robopaint",
+            )
 
         env = self._build_env(
             task,
@@ -332,7 +396,9 @@ class _WorkerSessionHost:
             self._env = env
         runtime_kwargs: dict[str, Any] = {
             "env": env,
-            "sam3_client": self._get_sam3(),
+            "sam3_client": None
+            if self.environment == "robopaint"
+            else self._get_sam3(),
             "max_episode_steps": max_episode_steps,
         }
 
@@ -357,6 +423,7 @@ class _WorkerSessionHost:
                 output_dir=output_dir,
                 record_artifacts=record_artifacts,
                 image_size=image_size,
+                native_image_size=bool(req.get("native_image_size", False)),
                 max_actions_per_call=max_actions,
                 reasoning=reasoning,
                 include_jaw_mm=include_jaw_mm,
@@ -386,6 +453,9 @@ class _WorkerSessionHost:
                 max_actions_per_call=max_actions,
                 include_jaw_mm=effective_jaw_mm,
                 include_orientation_cheatsheet=include_orientation_cheatsheet,
+                max_steps_per_attempt=env.max_steps_per_attempt
+                if self.environment == "robopaint"
+                else 96,
             )
             init_obs = toolkit.initial_observation()
             init_state_id = self._backend.extract_init_state_id(task, env)
@@ -437,14 +507,24 @@ class _WorkerSessionHost:
         if toolkit is None:
             raise RuntimeError("No active session in worker")
         result = toolkit.execute_tool(req["name"], req["arguments"])
+        infrastructure_error = toolkit.infrastructure_error
+        done = toolkit.completion_result() is not None
+        terminal = {}
+        if self.environment == "robopaint":
+            if infrastructure_error is not None:
+                raise WorkerInfrastructureError(infrastructure_error)
+            done = self._env.episode_ended
+            if done:
+                terminal = self._env.terminal_result or {}
         return {
+            **terminal,
             "text": result.to_text(),
             "images": [bytes(img) for img in result.images],
-            "done": toolkit.completion_result() is not None,
+            "done": done,
             "success": bool(toolkit.solved()),
             "truncated": bool(toolkit.truncated),
             "progress_score": toolkit.progress(),
-            "infrastructure_error": toolkit.infrastructure_error,
+            "infrastructure_error": infrastructure_error,
             "sam3_service_errors": list(toolkit.sam3_service_errors),
         }
 
@@ -498,6 +578,8 @@ class _WorkerSessionHost:
                     if callable(close_fn):
                         close_fn()
             except Exception as exc:
+                if self.environment == "robopaint":
+                    raise
                 logger.warning(
                     "Ignoring env.close() error during worker cleanup: %r", exc
                 )
@@ -546,6 +628,11 @@ def _run_worker(args: argparse.Namespace) -> None:
         gpu=args.gpu,
         render_quality=render_quality,
         slots_per_worker=int(getattr(args, "slots_per_worker", 1) or 1),
+        port_base=args.port_base,
+        port_slot=args.port_slot,
+        port_stride=args.port_stride,
+        reward_endpoint=args.reward_endpoint,
+        reward_timeout_s=args.reward_timeout_s,
     )
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -589,6 +676,33 @@ def _run_worker(args: argparse.Namespace) -> None:
                     reply["req_id"] = req_id
                 _send_msg(sock, reply)
             except Exception as exc:
+                if args.env == "robopaint":
+                    from robots.rl.envs.robopaint import RoboPaintError
+
+                    detail = None
+                    if isinstance(exc, RoboPaintError):
+                        detail = exc.as_dict()
+                    elif isinstance(exc, WorkerInfrastructureError):
+                        detail = exc.detail
+                    elif op == "open" and isinstance(exc, ValueError):
+                        detail = {
+                            "kind": "env_setup",
+                            "message": str(exc),
+                            "retryable": False,
+                        }
+                    if detail is not None:
+                        _send_msg(
+                            sock,
+                            {
+                                "ok": False,
+                                "infrastructure_error": {
+                                    **host._task_context,
+                                    **detail,
+                                },
+                                **({"req_id": req_id} if req_id is not None else {}),
+                            },
+                        )
+                        continue
                 err_reply: dict[str, Any] = {
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",
@@ -623,13 +737,38 @@ def _build_worker_parser() -> argparse.ArgumentParser:
         default=None,
     )
     parser.add_argument("--slots-per-worker", type=int, default=1)
+    parser.add_argument("--port-slot", type=int, default=0)
+    parser.add_argument(
+        "--port-base",
+        type=int,
+        default=DEFAULT_PORT_BASE,
+        help="Start of the RoboPaint Unity port ranges",
+    )
+    parser.add_argument(
+        "--port-stride",
+        type=int,
+        default=DEFAULT_PORT_STRIDE,
+        help="Number of Unity ports reserved per RoboPaint worker",
+    )
+    parser.add_argument(
+        "--reward-endpoint", default=None, help="RoboPaint reward service URL"
+    )
+    parser.add_argument(
+        "--reward-timeout-s", type=float, default=DEFAULT_REWARD_TIMEOUT_S
+    )
     return parser
 
 
 def main() -> None:
     _raise_nofile_limit()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    args = _build_worker_parser().parse_args()
+    parser = _build_worker_parser()
+    args = parser.parse_args()
+    if args.env == "robopaint":
+        try:
+            args.reward_endpoint = require_reward_endpoint(args.reward_endpoint)
+        except ValueError as exc:
+            parser.error(str(exc))
     _run_worker(args)
 
 

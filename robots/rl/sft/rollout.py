@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import time
 from collections.abc import Sequence
@@ -80,6 +81,46 @@ class InfraEpisodeError(RuntimeError):
     def __init__(self, message: str, *, kind: str) -> None:
         super().__init__(message)
         self.kind = kind
+
+
+def _finite_reward(value: Any) -> float | None:
+    """Return ``value`` as a finite float, or ``None`` when it is not a real score."""
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return float(value)
+    return None
+
+
+def _terminal_envelope(executed: dict[str, Any]) -> dict[str, Any]:
+    """Extract the optional continuous-score envelope of a simulator receipt.
+
+    Environments that report no envelope fields add no keys, so binary-success
+    outcomes keep their existing shape. A malformed ``reward`` is a protocol
+    violation rather than a silently dropped score.
+    """
+    envelope: dict[str, Any] = {}
+    if "reward" in executed:
+        reward_value = executed["reward"]
+        reward = _finite_reward(reward_value)
+        if reward is None:
+            raise InfraEpisodeError(
+                f"Expected a finite reward from the simulator, found {reward_value!r}",
+                kind="tool_protocol",
+            )
+        envelope["reward"] = reward
+    components = executed.get("reward_components")
+    if isinstance(components, dict) and components:
+        envelope["reward_components"] = components
+    canvas_sha256 = executed.get("canvas_sha256")
+    if isinstance(canvas_sha256, str) and canvas_sha256:
+        envelope["canvas_sha256"] = canvas_sha256
+    reason = executed.get("termination_reason")
+    if isinstance(reason, str) and reason:
+        envelope["termination_reason"] = reason
+    return envelope
 
 
 def _normalize_tool_calls_for_turn(
@@ -152,6 +193,10 @@ async def run_episode(
 
     When ``recover_incomplete_decisions`` is enabled, one truncated reply and one
     unfinished final reply can be retried within ``max_turns``.
+
+    A receipt that reports ``reward``, plus optional ``reward_components``,
+    ``canvas_sha256``, and ``termination_reason``, contributes those values to
+    ``outcome``; an episode that received no score reports none.
     """
     started = time.perf_counter()
     resolved_provider = detect_provider(
@@ -230,6 +275,7 @@ async def run_episode(
         error_msg: str | None = None
         turns = 0
         recovery_turns: dict[str, int] = {}
+        terminal_fields: dict[str, Any] = {}
         usage_totals = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -448,6 +494,7 @@ async def run_episode(
                 done = bool(executed["done"])
                 if "progress_score" in executed:
                     progress_score = executed.get("progress_score")
+                terminal_fields = _terminal_envelope(executed)
             else:
                 if not done and turns >= max_turns:
                     reason = "request_limit"
@@ -492,6 +539,8 @@ async def run_episode(
         "num_images": len(conv.all_images_by_id()),
         "elapsed_s": round(time.perf_counter() - started, 2),
     }
+    # A simulator-reported terminal envelope decides its own reason and score.
+    outcome.update(terminal_fields)
 
     if recover_incomplete_decisions:
         outcome["recovery_turns"] = recovery_turns
@@ -788,6 +837,12 @@ def main() -> None:
     infra_err_path = args.output_dir / "infra_errors.jsonl"
     write_lock = asyncio.Lock()
     sem = asyncio.Semaphore(args.concurrency)
+    resumed_rewards: list[float] = []
+    for item in schedule:
+        record = completed.get(item["episode_key"]) or {}
+        reward = _finite_reward(record.get("reward"))
+        if reward is not None:
+            resumed_rewards.append(reward)
     stats = {
         "done": len(schedule) - len(pending),
         "solved": sum(
@@ -796,6 +851,8 @@ def main() -> None:
             if item["episode_key"] in completed
             and completed[item["episode_key"]].get("success")
         ),
+        "rewarded": len(resumed_rewards),
+        "reward_sum": sum(resumed_rewards),
         "infra_errors": 0,
         "turns_sum": 0,
         "new_done": 0,
@@ -899,6 +956,10 @@ def main() -> None:
                         else None
                     ),
                 }
+                if "reward" in outcome:
+                    manifest_rec["reward"] = outcome["reward"]
+                if "canvas_sha256" in outcome:
+                    manifest_rec["canvas_sha256"] = outcome["canvas_sha256"]
                 async with write_lock:
                     with manifest_path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(manifest_rec, ensure_ascii=False) + "\n")
@@ -908,6 +969,9 @@ def main() -> None:
                     stats["turns_sum"] += int(outcome["turns"])
                     if outcome["success"]:
                         stats["solved"] += 1
+                    if "reward" in outcome:
+                        stats["rewarded"] += 1
+                        stats["reward_sum"] += outcome["reward"]
                     if stats["new_done"] % 10 == 0 or stats["done"] == len(schedule):
                         elapsed = max(1e-6, time.perf_counter() - stats["started_at"])
                         rate_hr = 3600.0 * stats["new_done"] / elapsed
@@ -945,6 +1009,9 @@ def main() -> None:
         "success_rate": solved / max(len(all_records), 1),
         "results": all_records,
     }
+    if stats["rewarded"] > 0:
+        summary["rewarded_episodes"] = stats["rewarded"]
+        summary["mean_reward"] = stats["reward_sum"] / stats["rewarded"]
     _atomic_write_json(args.output_dir / "summary.json", summary)
     logger.info(
         "Rollout complete: %d/%d completed (%d solved, %.1f%%, %d infra errors)",

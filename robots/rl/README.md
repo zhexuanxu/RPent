@@ -226,6 +226,141 @@ For topologies that aggregate simulator pools across multiple hosts or collocate
   2. **Layer 2 (`SimPoolRouter` cross-host failover)**: On retryable backend open errors (`502`/`503`/`504`, OOM `500`, or transport drops), releases the reservation, puts the failing backend in brief cooldown (`--failover-cooldown-s`, default `10s`), and automatically fails over to another healthy backend host.
   3. **Layer 3 (RLinf `RPentAgentLoopWorker` client backoff + `GroupDiscarded` isolation)**: Retries infrastructure errors with exponential backoff (`max_infra_retries: 3`, `infra_retry_backoff_s: 5.0`); if retries are still exhausted in async mode, `RPentEpisodeError` (subclass of `GroupDiscarded`) cleanly cancels and discards only that single group (bounded by `rollout_buffer.max_dropped_groups_per_step`) instead of terminating distributed training.
 
+## RoboPaint
+
+Run single-attempt RoboPaint episodes with the AgentArk Unity 1.0.5 player, the Task 107 assets, and a versioned reference dataset. Each simulator host needs the same dataset contents under `ROBOPAINT_DATASET_ROOT`. References and Stage 2 masks are 1024×725 PNG files, addressed by paths relative to that root and verified by SHA-256 on open.
+
+The `robopaint-20261202-v2` release contains 400 Stage 1 references, 500 Stage 2 references with subject masks, and 400 manually approved Stage 3 references. The package includes the full catalog, the 600-task and 30-task manifests, and both RLinf training manifests under `rlinf/`. From the unpacked dataset directory, run `sha256sum --quiet -c SHA256SUMS` before using it on a new host.
+
+### Start the Reward Service
+
+Use a separate Python 3.12 environment and reserve a GPU outside the Unity and training allocations. The example uses physical GPU 7 for scoring and GPU 4 for Unity. The service authenticates its frozen DINOv2 and SigLIP checkpoints on startup. Use the default model sources to fetch the pinned snapshots or pass local snapshot directories with `--dino-model`, `--siglip-model`, and `--local-files-only`.
+
+```bash
+uv venv --python 3.12 .venv-robopaint-reward
+uv pip install --python .venv-robopaint-reward/bin/python -e '.[robopaint-reward]'
+CUDA_VISIBLE_DEVICES=7 .venv-robopaint-reward/bin/python -m robots.rl.reward.server \
+  --host 127.0.0.1 --port 28569 --device cuda:0
+```
+
+Check `http://127.0.0.1:28569/health` for the frozen scorer version (`robopaint-v4.1-3bdd828bb21b`) before starting Unity workers.
+
+The dedicated 4090 D profile (same frozen DINOv2 + SigLIP backbone as `robopaint-v4.1-3bdd828bb21b`, measured on `robopaint-v3-10b2b10fa3b1`) completed all 114 HTTP requests on 18 non-official references. The profile used 6 warm-up requests, 36 serial requests, and 72 requests in pairs. Peak device memory was 1,535 MiB. After shutdown, GPU memory returned to its 7 MiB baseline, the CUDA process exited, and the port was released.
+
+| Scorer latency on dedicated 4090 D | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: |
+| Server queue | 0.132 | 142.504 | 143.427 |
+| Server inference | 143.079 | 159.694 | 161.311 |
+| Client round trip with two concurrent requests | 149.394 | 305.261 | 307.187 |
+
+A future deployment that shares the scorer GPU with training needs one service owner to stop new score requests, drain in-flight requests, and verify GPU memory release before loading the actor. After waking the scorer, verify that it can score before reopening the simulator pool.
+
+### Start the Unity Pool and Router
+
+Install the worker dependencies in a Python 3.10.12 environment. On the simulator host, start a private NVIDIA Xorg display `:104` for GPU 4 by PCI BusID with `-nolisten tcp`. Use `AllowEmptyInitialConfiguration` and `UseDisplayDevice "None"` for headless rendering. Verify that `DISPLAY=:104 glxinfo -B` reports the NVIDIA renderer. Export `XAUTHORITY` if the display requires it. RoboPaint uses OpenGL through Xorg. Keep `--sam3-endpoint` unset for the RGB-only tool set.
+
+In a separate shell from the repository root, set the paths to your unpacked Unity player and dataset, then start two warm workers.
+
+```bash
+uv venv --python 3.10.12 .venv-robopaint
+uv pip install --python .venv-robopaint/bin/python -r requirements/rl-robopaint.txt
+source .venv-robopaint/bin/activate
+export AGENTARK_ENV_PATH="$HOME/robopaint/runtime/AgentArk.x86_64"
+export ROBOPAINT_DATASET_ROOT="$HOME/robopaint/robopaint-20261202-v2"
+DISPLAY=:104 python -m robots.rl.server serve \
+  --env robopaint --gpus 4 --workers 2 --port 28566 --sleepable \
+  --max-episodes-per-worker 6 --reward-endpoint http://127.0.0.1:28569 \
+  --log-dir logs/robopaint
+```
+
+Start the router in another worker shell. Point `--backends` at one or more healthy RoboPaint pools. Check the router's `/health` for two idle workers before starting the two-episode RLinf check.
+
+```bash
+source .venv-robopaint/bin/activate
+python -m robots.rl.server router --env robopaint --port 28567 \
+  --backends http://127.0.0.1:28566
+```
+
+For supervised startup, use [the service configuration example](../../tools/rl/sim_services.example.yaml). On a RoboPaint-only node, omit the `sam3` section and enable `robopaint_reward` and `simulators.robopaint` in the local copy. When the scorer runs on a separate host, set `reward_endpoint` to its URL and enable the local simulator only. For a multi-GPU Unity pool, set `displays` to map each physical GPU to its own NVIDIA Xorg display.
+
+```bash
+python tools/rl/serve.py --config /path/to/robopaint-services.yaml --only robopaint_reward,robopaint
+```
+
+### Run a Reference Task
+
+Export `MODEL_URL` as your OpenAI-compatible `/v1` URL and `MODEL_NAME` as its served model ID. In a worker shell with the same dataset root, generate a one-line manifest from the first Stage 1 reference and run it through the router.
+
+```bash
+python tools/rl/jobs/prepare_robopaint.py \
+  --dataset-root "$ROBOPAINT_DATASET_ROOT" --dataset-version robopaint-20261202-v2 \
+  --reference stage1/stage1_0001/reference.png --output-dir manifests/robopaint
+python -m robots.rl.rollout --model-url "$MODEL_URL" --model-name "$MODEL_NAME" \
+  --provider openai --sim-url http://127.0.0.1:28567 --concurrency 1 \
+  --max-actions-per-call 16 --max-episode-steps 32 --max-turns 80 \
+  --tasks-jsonl manifests/robopaint/robopaint-smoke.jsonl --output-dir runs/robopaint
+```
+
+The opening displays the reference, overhead camera, and side camera in that order. With the default display width of 512, the reference is 512×362 and both cameras are 512×384. Use `view_env` to observe the two cameras, `execute_actions` for a batch of waypoints, and `submit_painting` to finish. Waypoint positions are in centimeters. The native horizon is the lower of the task's `max_steps_per_attempt` and the requested simulator step limit.
+
+An explicit submission or native step limit returns a continuous reward in `[0,1]` with a separate terminal reason. The reward service receives the verified native canvas as PNG bytes. RPent reports success at `reward >= 0.5`. Closing or canceling a session releases resources. RLinf records zero reward when a policy exhausts its turn limit.
+
+With artifact recording disabled, regular actions and observations produce no per-step files. Unity uses temporary staging files during native initialization and terminal export. Session cleanup removes those files.
+
+### Export the 600-Task Standard Subset
+
+`tools/rl/jobs/export_robopaint_subset.py` writes the deterministic 600-task standard subset and the 30-task evaluation set from a released dataset. It reads `catalog.jsonl` and `sources_and_licenses.jsonl`, reuses the existing images, and verifies the SHA-256 of every selected reference and Stage 2 subject mask. For `robopaint-20261202-v2`, it also requires an accepted review entry for each of the 400 Stage 3 reference hashes and verifies the full Stage 3 pool's cross-reference pHash distance.
+
+```bash
+python3 tools/rl/jobs/export_robopaint_subset.py \
+  --dataset-root "$ROBOPAINT_DATASET_ROOT" \
+  --out-dir manifests/robopaint-600 \
+  --seed 107
+```
+
+`--seed` defaults to `107` and `--eval-count-per-stage` to `10`. Candidates inside a stratum are sorted by `task_name` and sampled with `random.Random(f"{seed}:{bucket}")`, so one seed yields byte-identical output. A stratum quota the dataset cannot satisfy raises instead of shrinking the subset. The job imports only the standard library, so it runs under the render node's system `python3`.
+
+The output directory holds `catalog_600.jsonl`, `stage1_200.jsonl`, `stage2_200.jsonl`, `stage3_200.jsonl`, `eval_ds_flash_30.jsonl`, and `subset_600_summary.json`. Each of the three stage files contains 200 tasks. The evaluation file contains 10 per stage. The manifest rows retain the catalog's task schema for `python -m robots.rl.rollout --tasks-jsonl` and RLinf's `examples/agent/rpent/prepare_tasks.py --robopaint-catalog`. Run the latter with `--split train` in the subset's RLinf output directory and name the resulting file `train_600.jsonl`.
+
+The v2 Stage 1 quotas are `33 / 27 / 35 / 35 / 38 / 32` for `1A`–`1F`, with 17 single glyphs and 15 project word references in `1F`. Stage 2 includes 80 procedural references, 100 Twemoji, and 20 project wordmarks on plain paper. Stage 3 includes 70 artworks, 70 landmarks, and 60 natural wonders or still lifes. At most 17 landmarks use the skyline exception. The 30-task evaluation draws from these same 600 tasks.
+
+To run the released v2 evaluation from the same dataset root, pass `--tasks-jsonl "$ROBOPAINT_DATASET_ROOT/eval_ds_flash_30.jsonl"` to `robots.rl.rollout`. The v2 ds-flash run uses three warm workers, a 16-action call limit, 32 native steps, and 60 model turns.
+
+The historical v1 manifests have the digests below. Their Stage 2 quota is 100 procedural and 100 Twemoji, and their Stage 3 quota is 80 landscapes, 60 architecture references, and 60 still lifes.
+
+| Manifest | Tasks | SHA-256 |
+| :--- | ---: | :--- |
+| `catalog_600.jsonl` | 600 | `aca1b5f261711ff1ce213e2ed9c82bab250461e4a85344ad4ec61fdc4216b5c3` |
+| `eval_ds_flash_30.jsonl` | 30 | `8e8a635adb39717d67f89333ddd0898cfc459347c9d3a11c9f5b83381e75a839` |
+
+### Historical 30-Task ds-flash Evaluation (v1)
+
+The v1 baseline used the earlier RoboPaint prompt, `eval_ds_flash_30.jsonl`, and `deepseek-v4.1-flash-1017` on an OpenAI-compatible MaaS endpoint. It used three warm Unity workers behind the router and the frozen `robopaint-v3-10b2b10fa3b1` scorer on a dedicated GPU. The command records the v1 evaluation settings.
+
+```bash
+python -m robots.rl.rollout --model-url "$MODEL_URL" --model-name "$MODEL_NAME" \
+  --provider openai --sim-url http://127.0.0.1:28567 \
+  --tasks-jsonl manifests/robopaint-600/eval_ds_flash_30.jsonl \
+  --output-dir runs/ds-flash-30 --concurrency 3 \
+  --max-actions-per-call 16 --max-episode-steps 32 --max-turns 40 \
+  --max-tokens 16384 --context-window 65536 --context-management dynamic \
+  --image-size 512 --no-include-jaw-mm --temperature 0.7 \
+  --record-artifacts --save-trajectory --resume \
+  --request-timeout-s 900 --max-llm-retries 8 --max-infra-retries 3
+```
+
+All 30 v1 tasks produced model completion records. The 26 with a native reward averaged `0.1243` (median `0.1283`, standard deviation `0.0588`, maximum `0.2120`). The mean across all 30 was `0.1077`, counting the three `response_truncated` and one `request_limit` episodes without native results as zero. The all-task means for Stages 1, 2, and 3 were `0.1031`, `0.0835`, and `0.1365`. Five infrastructure errors were rerun through `--resume`, leaving `infra_errors=0`.
+
+The v1 audit identified spatial coordinate error as the largest contributor to low scores. For Stage 3, the reward had a Spearman correlation of `-0.71` with the offset proxy and `+0.64` with mask IoU. Scores above zero spanned `0.0807`, with a `56.7%` weight on the rescaled SigLIP term. Stage 2 reached the 32-batch limit in `20%` of episodes and left the canvas unfinished in `10%`. Stage 3 reached the limit in `0%` of episodes. The archived v1 run used 32 batches for all stages.
+
+### Plan A Worktable Calibration (v2)
+
+On the 4090 D Unity worktable, the native `1024×725` canvas covered X `29.71–63.73 cm` and Y `−33.11–14.85 cm`. X decreases down the image and Y decreases to the right. A second seed shifted the three shared marks by at most `0.448 px` (`0.0210 cm`).
+
+Flange Z of `9.0 cm` produced a fine line. At `6.5–7.0 cm`, complete strokes measured `2.44–2.77 cm` wide. Contact protection triggered when the `6.0 cm` descent reached `6.01 cm`. The v2 prompt uses `6.4–7.0 cm` for wide fills, prescribes `16.0 cm` for travel, and tells the model to recover by lifting vertically `2.0 cm` at the measured X and Y. The scene's `7.8 cm` table-height field is a medium-stroke flange reference.
+
+The prompt asks the model to plan only the next one or two stroke batches each turn and keep its reasoning short.
+
 ## Unit Tests
 
 ```bash

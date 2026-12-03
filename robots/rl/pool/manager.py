@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import random
 import shutil
@@ -38,7 +39,15 @@ from robots.rl.pool.vram import (
     _VramReservation,
     is_oom_or_crash_error,
 )
-from robots.rl.pool.worker import _async_recv, _async_send
+from robots.rl.pool.worker import (
+    DEFAULT_PORT_BASE,
+    DEFAULT_PORT_STRIDE,
+    DEFAULT_REWARD_TIMEOUT_S,
+    WorkerInfrastructureError,
+    _async_recv,
+    _async_send,
+    require_reward_endpoint,
+)
 from rpent.utils.logging import get_logger
 
 logger = get_logger("rl_sim_pool")
@@ -58,15 +67,17 @@ def _is_transport_disconnect(exc: BaseException) -> bool:
 class _WorkerHandle:
     worker_id: int
     gpu: int | None
-    proc: subprocess.Popen
-    reader: asyncio.StreamReader
-    writer: asyncio.StreamWriter
+    proc: subprocess.Popen | None = None
+    reader: asyncio.StreamReader | None = None
+    writer: asyncio.StreamWriter | None = None
     episodes: int = 0
     busy: bool = False
     alive: bool = True
     replaced: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     scratch_dir: Path | None = None
+    slot: int | None = None
+    _cleanup_task: asyncio.Task[None] | None = None
     slots_capacity: int = 1
     active_sessions: set[str] = field(default_factory=set)
     pending_opens: int = 0
@@ -84,6 +95,8 @@ class _WorkerHandle:
 
     async def rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
         async with self.lock:
+            if not self.alive:
+                raise EOFError(f"Worker {self.worker_id} is offline")
             self.busy = True
             try:
                 await _async_send(self.writer, payload)
@@ -95,30 +108,10 @@ class _WorkerHandle:
             finally:
                 self.busy = False
         if not reply.get("ok"):
+            if reply.get("infrastructure_error") is not None:
+                raise WorkerInfrastructureError(reply["infrastructure_error"])
             raise RuntimeError(reply.get("error", "worker error"))
         return reply["result"]
-
-    def kill(self) -> None:
-        self.alive = False
-        try:
-            self.writer.close()
-        except Exception:
-            pass
-        if self.proc.poll() is None:
-            try:
-                pid = getattr(self.proc, "pid", None)
-                if isinstance(pid, int) and pid > 0 and os.name == "posix":
-                    try:
-                        os.killpg(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        self.proc.kill()
-                else:
-                    self.proc.kill()
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
-        if self.scratch_dir is not None:
-            shutil.rmtree(self.scratch_dir, ignore_errors=True)
 
 
 def _task_affinity_key(environment: str, task: dict[str, Any] | None) -> str | None:
@@ -197,6 +190,10 @@ class SimPoolManager:
         render_quality: str | None = None,
         slots_per_worker: int = 1,
         multi_slot_close_timeout_s: float = 600.0,
+        port_base: int = DEFAULT_PORT_BASE,
+        port_stride: int = DEFAULT_PORT_STRIDE,
+        reward_endpoint: str | None = None,
+        reward_timeout_s: float = DEFAULT_REWARD_TIMEOUT_S,
     ) -> None:
         self.environment = environment
         self._spec = get_env_spec(environment)
@@ -229,8 +226,10 @@ class SimPoolManager:
         self.max_concurrent_spawns = max_concurrent_spawns
         self.log_dir = log_dir
         resolved_quality = (
-            render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast"
-        ).strip().lower()
+            (render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast")
+            .strip()
+            .lower()
+        )
         if resolved_quality not in ("high", "fast"):
             raise ValueError(
                 f"Invalid render_quality={resolved_quality!r}; expected 'high' or 'fast'"
@@ -238,6 +237,23 @@ class SimPoolManager:
         self.render_quality = resolved_quality
         self.slots_per_worker = max(1, int(slots_per_worker))
         self.multi_slot_close_timeout_s = max(0.01, float(multi_slot_close_timeout_s))
+        self.port_base = port_base
+        self.port_stride = port_stride
+        self.reward_endpoint = reward_endpoint
+        self.reward_timeout_s = reward_timeout_s
+        if self.environment == "robopaint":
+            if not (
+                1024 <= port_base
+                and port_stride > 0
+                and port_base + num_workers * port_stride <= 65536
+            ):
+                raise ValueError(
+                    "RoboPaint port_base, port_stride and workers must define valid, disjoint port ranges"
+                )
+            if not (math.isfinite(reward_timeout_s) and reward_timeout_s > 0):
+                raise ValueError(
+                    "RoboPaint reward_timeout_s must be positive and finite"
+                )
 
         default_min_gb, default_est_gb = self._spec.default_vram_policy_gb
         if min_free_vram_gb is None:
@@ -277,9 +293,15 @@ class SimPoolManager:
         self._session_record_artifacts: dict[str, bool] = {}
         self._workers: set[_WorkerHandle] = set()
         self._bg_close_tasks: set[asyncio.Task[Any]] = set()
+        self._free_slots = set(range(num_workers))
+        self._quarantined_workers: set[int] = set()
+        self._pending_cleanups: set[asyncio.Task[None]] = set()
+        self._pending_spawns: set[asyncio.Task[_WorkerHandle]] = set()
+        self._cleanup_sem = asyncio.Semaphore(4)
         self._next_worker_id = 0
         self._shutting_down = False
         self._sleeping = False
+        self._sleep_generation = 0
         self._lifecycle_lock = asyncio.Lock()
         self._spawn_sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(max_concurrent_spawns)
@@ -292,6 +314,8 @@ class SimPoolManager:
         return self._pending_vram.snapshot_mb()
 
     async def start(self) -> None:
+        if self.environment == "robopaint":
+            self.reward_endpoint = require_reward_endpoint(self.reward_endpoint)
         if self._sock_path.exists():
             self._sock_path.unlink()
         self._server = await asyncio.start_unix_server(
@@ -328,6 +352,14 @@ class SimPoolManager:
     async def _spawn_worker(
         self, gpu: int | None, *, max_attempts: int = 3
     ) -> _WorkerHandle:
+        task = asyncio.create_task(self._spawn_with_retries(gpu, max_attempts))
+        self._pending_spawns.add(task)
+        task.add_done_callback(self._pending_spawns.discard)
+        return await task
+
+    async def _spawn_with_retries(
+        self, gpu: int | None, max_attempts: int
+    ) -> _WorkerHandle:
         last_exc: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
@@ -349,17 +381,34 @@ class SimPoolManager:
                     max_attempts,
                     exc,
                 )
-                await asyncio.sleep(1.0)
+                await self._sleep_cancellable(1.0)
         assert last_exc is not None
         raise last_exc
 
     async def _spawn_worker_impl(self, gpu: int | None) -> _WorkerHandle:
+        if self._sleeping or self._shutting_down:
+            raise asyncio.CancelledError(
+                "SimPoolManager entered sleep/shutdown during spawn"
+            )
         wid = self._next_worker_id
         self._next_worker_id += 1
         scratch_dir = (
             self._sock_dir / f"worker-{wid}"
             if self._spec.backend_cls.needs_scratch_dir
             else None
+        )
+        slot = None
+        if self.environment == "robopaint":
+            if not self._free_slots:
+                raise RuntimeError("No verified free RoboPaint worker slot")
+            slot = min(self._free_slots)
+            self._free_slots.remove(slot)
+        handle = _WorkerHandle(
+            wid,
+            gpu,
+            scratch_dir=scratch_dir,
+            slot=slot,
+            slots_capacity=self.slots_per_worker,
         )
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
@@ -389,9 +438,7 @@ class SimPoolManager:
         if self.sam3_endpoint:
             cmd.extend(["--sam3-endpoint", self.sam3_endpoint])
         curobo_url = (
-            self.curobo_endpoints_by_gpu.get(gpu)
-            if gpu is not None
-            else None
+            self.curobo_endpoints_by_gpu.get(gpu) if gpu is not None else None
         ) or self.curobo_default_endpoint
         if curobo_url:
             cmd.extend(["--curobo-endpoint", curobo_url])
@@ -399,6 +446,21 @@ class SimPoolManager:
             cmd.extend(["--assets-path", self.assets_path])
         if self.libero_type:
             cmd.extend(["--libero-type", self.libero_type])
+        if slot is not None:
+            cmd.extend(
+                [
+                    "--port-base",
+                    str(self.port_base),
+                    "--port-slot",
+                    str(slot),
+                    "--port-stride",
+                    str(self.port_stride),
+                    "--reward-timeout-s",
+                    str(self.reward_timeout_s),
+                ]
+            )
+            if self.reward_endpoint:
+                cmd.extend(["--reward-endpoint", self.reward_endpoint])
 
         env = os.environ.copy()
         env.setdefault("MALLOC_ARENA_MAX", "2")
@@ -409,22 +471,29 @@ class SimPoolManager:
         if curobo_url:
             env["RPENT_CUROBO_ENDPOINT"] = curobo_url
 
-        log_fh = subprocess.DEVNULL
-        if self.log_dir is not None:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
-            log_fh = (self.log_dir / f"{self.environment}_worker_{wid}.log").open("ab")
-
-        proc = subprocess.Popen(
-            cmd,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-        if log_fh is not subprocess.DEVNULL:
-            log_fh.close()
-
         try:
+            if scratch_dir is not None:
+                scratch_dir.mkdir(mode=0o700)
+            if self.log_dir is None:
+                handle.proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+            else:
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                with (self.log_dir / f"{self.environment}_worker_{wid}.log").open(
+                    "ab"
+                ) as log_fh:
+                    handle.proc = subprocess.Popen(
+                        cmd,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        start_new_session=True,
+                    )
             deadline = loop.time() + 240.0
             while not waiter.done():
                 remaining = deadline - loop.time()
@@ -432,7 +501,7 @@ class SimPoolManager:
                     raise asyncio.TimeoutError(
                         f"{self.environment} worker {wid} on GPU {gpu} timed out waiting for ready"
                     )
-                rc = proc.poll()
+                rc = handle.proc.poll()
                 if rc is not None:
                     raise RuntimeError(
                         f"{self.environment} worker {wid} on GPU {gpu} exited early with code {rc}"
@@ -443,59 +512,107 @@ class SimPoolManager:
                     )
                 except asyncio.TimeoutError:
                     continue
-            reader, writer = waiter.result()
+            handle.reader, handle.writer = waiter.result()
             if self._sleeping or self._shutting_down:
-                writer.close()
                 raise asyncio.CancelledError(
                     "SimPoolManager entered sleep/shutdown during spawn"
                 )
         except BaseException:
             self._ready_waiters.pop(wid, None)
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        logger.warning(
-                            "%s worker %d (pid=%d) did not exit within 15s after SIGKILL",
-                            self.environment,
-                            wid,
-                            proc.pid,
-                        )
-            finally:
-                if scratch_dir is not None:
-                    shutil.rmtree(scratch_dir, ignore_errors=True)
+            if waiter.done() and not waiter.cancelled():
+                handle.reader, handle.writer = waiter.result()
+            await asyncio.shield(self._retire_worker(handle))
             raise
-        handle = _WorkerHandle(
-            wid,
-            gpu,
-            proc,
-            reader,
-            writer,
-            scratch_dir=scratch_dir,
-            slots_capacity=self.slots_per_worker,
-        )
         self._workers.add(handle)
-        await self._idle.put(handle)
+        self._idle.put_nowait(handle)
         self._slot_notify.set()
         return handle
 
-    async def _replace_worker(self, handle: _WorkerHandle) -> None:
-        if handle.replaced:
-            return
+    def _retire_worker(self, handle: _WorkerHandle) -> asyncio.Task[None]:
+        if handle._cleanup_task is not None:
+            return handle._cleanup_task
         handle.replaced = True
+        handle.alive = False
         self._workers.discard(handle)
         self._cohort_workers.discard(handle)
-        for orphan_sid in list(handle.active_sessions):
+        for orphan_sid in handle.active_sessions:
             self._sessions.pop(orphan_sid, None)
             self._session_cohorts.pop(orphan_sid, None)
             self._session_record_artifacts.pop(orphan_sid, None)
         handle.active_sessions.clear()
         handle.pending_opens = 0
         handle.pending_closes = 0
-        handle.kill()
-        if not self._shutting_down and not self._sleeping:
+        self._slot_notify.set()
+        if handle.writer is not None:
+            try:
+                handle.writer.close()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to close %s worker %d stream: %s",
+                    self.environment,
+                    handle.worker_id,
+                    exc,
+                )
+        task = asyncio.create_task(self._finish_cleanup(handle))
+        handle._cleanup_task = task
+        self._pending_cleanups.add(task)
+        task.add_done_callback(self._pending_cleanups.discard)
+        return task
+
+    def _cleanup_worker_process(self, handle: _WorkerHandle) -> None:
+        if handle.proc is not None and handle.proc.poll() is None:
+            try:
+                pid = getattr(handle.proc, "pid", None)
+                if isinstance(pid, int) and pid > 0 and os.name == "posix":
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        handle.proc.kill()
+                else:
+                    handle.proc.kill()
+            except ProcessLookupError:
+                pass
+            handle.proc.wait(timeout=15)
+        if handle.slot is not None:
+            from robots.rl.envs.robopaint import cleanup_killed_worker
+
+            assert handle.scratch_dir is not None
+            cleanup_killed_worker(
+                handle.scratch_dir,
+                port_base=self.port_base,
+                port_slot=handle.slot,
+                port_stride=self.port_stride,
+            )
+        elif handle.scratch_dir is not None and handle.scratch_dir.exists():
+            shutil.rmtree(handle.scratch_dir)
+
+    async def _finish_cleanup(self, handle: _WorkerHandle) -> None:
+        try:
+            async with self._cleanup_sem:
+                await asyncio.to_thread(self._cleanup_worker_process, handle)
+        except Exception:
+            self._quarantined_workers.add(handle.worker_id)
+            logger.exception(
+                "Failed to verify %s worker %d cleanup (slot %s)",
+                self.environment,
+                handle.worker_id,
+                handle.slot,
+            )
+        else:
+            if handle.slot is not None:
+                self._free_slots.add(handle.slot)
+
+    async def _replace_worker(self, handle: _WorkerHandle) -> None:
+        first = handle._cleanup_task is None
+        generation = self._sleep_generation
+        await asyncio.shield(self._retire_worker(handle))
+        if (
+            first
+            and handle.worker_id not in self._quarantined_workers
+            and generation == self._sleep_generation
+            and not self._shutting_down
+            and not self._sleeping
+        ):
             try:
                 await self._spawn_worker(handle.gpu)
             except Exception:
@@ -658,7 +775,9 @@ class SimPoolManager:
             )
 
             def _affinity_bonus(w: _WorkerHandle) -> int:
-                return 1 if (task_key is not None and w.last_task_key == task_key) else 0
+                return (
+                    1 if (task_key is not None and w.last_task_key == task_key) else 0
+                )
 
             if has_gpu_telemetry:
                 self._pending_vram.reconcile(free_mib)
@@ -830,7 +949,11 @@ class SimPoolManager:
                     self._pending_vram.release(worker.gpu, reserve_token)
                 worker.pending_opens = max(0, worker.pending_opens - 1)
                 eff_slots = result.get("effective_slots")
-                if isinstance(eff_slots, int) and eff_slots >= 1 and self.slots_per_worker > 1:
+                if (
+                    isinstance(eff_slots, int)
+                    and eff_slots >= 1
+                    and self.slots_per_worker > 1
+                ):
                     worker.slots_capacity = min(self.slots_per_worker, eff_slots)
                 if sid not in self._sessions or worker.replaced:
                     closed_cleanly = True
@@ -861,7 +984,9 @@ class SimPoolManager:
                 self._session_record_artifacts.pop(sid, None)
                 worker.pending_opens = max(0, worker.pending_opens - 1)
                 worker.active_sessions.discard(sid)
-                if is_oom_or_crash_error(exc, worker):
+                if not isinstance(
+                    exc, WorkerInfrastructureError
+                ) and is_oom_or_crash_error(exc, worker):
                     asyncio.create_task(self._replace_worker(worker))
                     self._vram_monitor.invalidate()
                     if worker.gpu is not None:
@@ -928,7 +1053,7 @@ class SimPoolManager:
         if worker is None:
             raise KeyError(f"Unknown session {sid}")
         try:
-            return await worker.rpc(
+            result = await worker.rpc(
                 {
                     "op": "execute",
                     "session_id": sid,
@@ -936,7 +1061,26 @@ class SimPoolManager:
                     "arguments": arguments,
                 }
             )
+            if sid not in self._sessions:
+                raise asyncio.CancelledError("Session closed during execute")
+            return result
+        except asyncio.CancelledError:
+            if self._sessions.pop(sid, None) is not None:
+                self._session_cohorts.pop(sid, None)
+                self._session_record_artifacts.pop(sid, None)
+                worker.alive = False
+                asyncio.create_task(self._replace_worker(worker))
+            raise
         except Exception as exc:
+            if sid not in self._sessions:
+                raise asyncio.CancelledError("Session closed during execute") from exc
+            if isinstance(exc, WorkerInfrastructureError):
+                self._sessions.pop(sid, None)
+                self._session_cohorts.pop(sid, None)
+                self._session_record_artifacts.pop(sid, None)
+                worker.alive = False
+                asyncio.create_task(self._replace_worker(worker))
+                raise
             if is_oom_or_crash_error(exc, worker):
                 self._sessions.pop(sid, None)
                 self._session_cohorts.pop(sid, None)
@@ -1056,6 +1200,7 @@ class SimPoolManager:
             or (not is_multi_slot and worker.busy)
         )
         if worker.replaced or unavailable:
+            worker.alive = False
             asyncio.create_task(self._replace_worker(worker))
             return {"closed": True, "recycled": True}
         if is_multi_slot:
@@ -1073,9 +1218,42 @@ class SimPoolManager:
             await asyncio.wait_for(worker.rpc({"op": "close"}), timeout=30.0)
             recycled = self._release_worker_if_drained(worker, at_limit=at_limit)
             return {"closed": True, "recycled": recycled}
+        except asyncio.CancelledError:
+            asyncio.create_task(self._replace_worker(worker))
+            raise
         except Exception:
             asyncio.create_task(self._replace_worker(worker))
             return {"closed": True, "recycled": True}
+
+    async def _drain_workers(self) -> None:
+        self._sessions.clear()
+        self._session_cohorts.clear()
+        self._session_record_artifacts.clear()
+        self._cohort_workers.clear()
+        while not self._idle.empty():
+            self._idle.get_nowait()
+        for worker in list(self._workers):
+            self._retire_worker(worker)
+        spawns = list(self._pending_spawns)
+        for spawn in spawns:
+            spawn.cancel()
+        if spawns:
+            # A cancelled spawn may register a worker cleanup before it exits.
+            await asyncio.gather(*spawns, return_exceptions=True)
+        await self._wait_pending_cleanups()
+
+    async def _wait_pending_cleanups(self) -> None:
+        while self._pending_cleanups:
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in tuple(self._pending_cleanups))
+            )
+
+    def _check_quarantined_workers(self) -> None:
+        if self._quarantined_workers:
+            raise RuntimeError(
+                f"Unable to verify cleanup of {self.environment} workers "
+                f"{sorted(self._quarantined_workers)}; their resources are quarantined"
+            )
 
     async def sleep(self) -> dict[str, Any]:
         """Release all GPU workers on sleepable collocated nodes before training."""
@@ -1083,29 +1261,21 @@ class SimPoolManager:
             if not self.sleepable:
                 return self.health()
             self._sleeping = True
-            if self._sessions:
+            self._sleep_generation += 1
+            if self._sessions and self.environment != "robopaint":
                 await asyncio.gather(
                     *(self.close_session(sid) for sid in list(self._sessions)),
                     return_exceptions=True,
                 )
-            while not self._idle.empty():
-                try:
-                    self._idle.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
             for bg_task in list(self._bg_close_tasks):
                 bg_task.cancel()
             if self._bg_close_tasks:
-                await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
+                await asyncio.gather(
+                    *list(self._bg_close_tasks), return_exceptions=True
+                )
             self._bg_close_tasks.clear()
-            self._cohort_workers.clear()
-            for worker in list(self._workers):
-                worker.replaced = True
-                worker.kill()
-            self._workers.clear()
-            self._sessions.clear()
-            self._session_cohorts.clear()
-            self._session_record_artifacts.clear()
+            await self._drain_workers()
+            self._check_quarantined_workers()
             logger.info(
                 "SimPoolManager(%s) asleep: 0 GPU workers resident", self.environment
             )
@@ -1116,6 +1286,13 @@ class SimPoolManager:
         async with self._lifecycle_lock:
             if not self.sleepable:
                 return self.health()
+            if self._pending_spawns:
+                await asyncio.gather(
+                    *(asyncio.shield(task) for task in tuple(self._pending_spawns)),
+                    return_exceptions=True,
+                )
+            await self._wait_pending_cleanups()
+            self._check_quarantined_workers()
             if not self._sleeping and len(self._workers) >= self.num_workers:
                 return self.health()
             self._sleeping = False
@@ -1172,13 +1349,11 @@ class SimPoolManager:
             await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
         self._bg_close_tasks.clear()
         self._vram_monitor.shutdown()
-        for worker in list(self._workers):
-            worker.kill()
-        self._workers.clear()
-        self._sessions.clear()
+        await self._drain_workers()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
         if self._sock_path.exists():
             self._sock_path.unlink(missing_ok=True)
-        shutil.rmtree(self._sock_dir, ignore_errors=True)
+        if not self._quarantined_workers:
+            await asyncio.to_thread(shutil.rmtree, self._sock_dir, ignore_errors=True)

@@ -154,7 +154,11 @@ class Coordinates:
             "axes": metadata["axes"],
             "contract_version": metadata["contract_version"],
             "frame_version": self.version,
-            "orientation": "fixed-axis XYZ RPY radians; tool +x closes the jaws, +z approaches",
+            "orientation": (
+                "fixed-axis XYZ RPY radians; tool +z runs along the brush toward its tip"
+                if self.tcp == "native_flange"
+                else "fixed-axis XYZ RPY radians; tool +x closes the jaws, +z approaches"
+            ),
             "table_height_above_base_m": None
             if self.table_height_m is None
             else round(self.table_height_m, 6),
@@ -257,11 +261,13 @@ def camera_intrinsics_extrinsics(
         extrinsic = np.asarray(camera_meta["extrinsic_cam2world"], dtype=np.float64)
     elif "camera_to_world" in camera_meta:
         # USD (+X right, +Y up, -Z forward) -> OpenCV (+X right, +Y down, +Z forward)
-        extrinsic = np.asarray(camera_meta["camera_to_world"], dtype=np.float64) @ np.diag(
-            [1.0, -1.0, -1.0, 1.0]
-        )
+        extrinsic = np.asarray(
+            camera_meta["camera_to_world"], dtype=np.float64
+        ) @ np.diag([1.0, -1.0, -1.0, 1.0])
     else:
-        raise KeyError("camera_meta must provide extrinsic_cam2world or camera_to_world")
+        raise KeyError(
+            "camera_meta must provide extrinsic_cam2world or camera_to_world"
+        )
     return intrinsic, extrinsic
 
 
@@ -360,6 +366,17 @@ def box_from_mask(mask: np.ndarray) -> list[int]:
     rows = np.flatnonzero(mask.any(axis=1))
     cols = np.flatnonzero(mask.any(axis=0))
     return [int(rows[0]), int(cols[0]), int(rows[-1]) + 1, int(cols[-1]) + 1]
+
+
+def display_shape(native_shape: tuple[int, int], size: int | None) -> tuple[int, int]:
+    """Return (height, width) with the longer side scaled to size."""
+    if size is None:
+        return native_shape
+    if size < 1 or min(native_shape) < 1:
+        raise ValueError("image dimensions must be positive")
+    h, w = native_shape
+    scale = size / max(h, w)
+    return max(1, round(h * scale)), max(1, round(w * scale))
 
 
 def encode_png(

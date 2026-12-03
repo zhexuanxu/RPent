@@ -29,9 +29,18 @@ from robots.rl.protocol.wire import BINARY_EXECUTE_MEDIA_TYPE, unpack_execute_re
 class SimPoolClientError(RuntimeError):
     """Typed infrastructure error raised by ``SimPoolClient``."""
 
-    def __init__(self, message: str, *, kind: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        retryable: bool = True,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.retryable = retryable
+        self.detail = detail
 
 
 def _retry_delay_s(attempt: int, base_s: float = 2.0, cap_s: float = 30.0) -> float:
@@ -46,6 +55,39 @@ def _decode_binary_or_json_images(
     data = resp.json()
     images = [base64.b64decode(b64) for b64 in data.get("images_b64") or ()]
     return data, images
+
+
+def _decode_response(
+    resp: httpx.Response, *, kind: str
+) -> tuple[dict[str, Any], list[bytes]]:
+    if resp.status_code >= 400:
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if isinstance(detail, dict) and isinstance(detail.get("retryable"), bool):
+            raise SimPoolClientError(
+                str(detail.get("message", detail)),
+                kind=str(detail.get("kind", kind)),
+                retryable=detail["retryable"],
+                detail=detail,
+            )
+        raise SimPoolClientError(
+            f"HTTP {resp.status_code} on {resp.request.url}: {resp.text[:300]}",
+            kind=kind,
+            retryable=resp.status_code >= 500
+            or resp.status_code in (404, 408, 429, 499),
+        )
+    try:
+        meta, images = _decode_binary_or_json_images(resp)
+        if not isinstance(meta, dict):
+            raise ValueError(f"expected object metadata, got {type(meta).__name__}")
+        return meta, images
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise SimPoolClientError(
+            f"Malformed simulator response: {exc}", kind=kind, retryable=False
+        ) from exc
 
 
 class SimPoolClient:
@@ -68,7 +110,8 @@ class SimPoolClient:
         cohort_id: str | None = None,
         max_episode_steps: int = 10000,
         image_size: int | None = None,
-        max_actions_per_call: int = 4,
+        max_actions_per_call: int | None = 4,
+        native_image_size: bool = False,
         reasoning: bool = True,
         include_jaw_mm: bool = True,
         record_artifacts: bool = False,
@@ -111,6 +154,8 @@ class SimPoolClient:
                 }
                 if cohort_id is not None:
                     payload["cohort_id"] = cohort_id
+                if native_image_size:
+                    payload["native_image_size"] = True
                 try:
                     resp = await self._client.post(
                         url,
@@ -118,14 +163,12 @@ class SimPoolClient:
                         headers={"Accept": BINARY_EXECUTE_MEDIA_TYPE},
                         **post_kwargs,
                     )
-                    if resp.status_code >= 400:
-                        raise httpx.HTTPStatusError(
-                            f"HTTP {resp.status_code} on {url}: {resp.text[:300]}",
-                            request=resp.request,
-                            response=resp,
-                        )
-                    return _decode_binary_or_json_images(resp)
-                except (httpx.HTTPError, OSError, ValueError) as exc:
+                    return _decode_response(resp, kind="env_setup")
+                except SimPoolClientError as exc:
+                    if not exc.retryable:
+                        raise
+                    last_exc = exc
+                except (httpx.HTTPError, OSError) as exc:
                     last_exc = exc
             if infra_attempt < max_infra_retries:
                 await asyncio.sleep(_retry_delay_s(infra_attempt, base_s=retry_base_s))
@@ -138,7 +181,12 @@ class SimPoolClient:
         )
         raise SimPoolClientError(
             f"SimPoolServer open failed for {label}: {err_detail}",
-            kind="env_setup",
+            kind=last_exc.kind
+            if env_name == "robopaint" and isinstance(last_exc, SimPoolClientError)
+            else "env_setup",
+            detail=last_exc.detail
+            if env_name == "robopaint" and isinstance(last_exc, SimPoolClientError)
+            else None,
         ) from last_exc
 
     async def execute(
@@ -156,14 +204,8 @@ class SimPoolClient:
                 json={"name": name, "arguments": arguments},
                 headers={"Accept": BINARY_EXECUTE_MEDIA_TYPE},
             )
-            if resp.status_code >= 400:
-                raise httpx.HTTPStatusError(
-                    f"HTTP {resp.status_code} on {url}: {resp.text[:300]}",
-                    request=resp.request,
-                    response=resp,
-                )
-            return _decode_binary_or_json_images(resp)
-        except (httpx.HTTPError, OSError, ValueError) as exc:
+            return _decode_response(resp, kind="tool_infrastructure")
+        except (httpx.HTTPError, OSError) as exc:
             raise SimPoolClientError(
                 f"SimPoolServer execute failed ({name}): {type(exc).__name__}: {exc}",
                 kind="tool_infrastructure",

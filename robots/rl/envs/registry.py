@@ -30,7 +30,9 @@ from typing import Any, Literal
 
 from robots.rl.protocol.validation import register_env_action_kind
 
-ActionKind = Literal["single_arm", "position_only", "dual_arm", "mobile", "dynamic"]
+ActionKind = Literal[
+    "single_arm", "position_only", "dual_arm", "mobile", "dynamic", "painting"
+]
 GpuMode = Literal["egl", "cuda"]
 ResizePolicy = Literal["non_native", "always", "never"]
 
@@ -106,6 +108,7 @@ class LiberoBackend(WorkerBackend):
         os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
         # Zero torch import in LIBERO workers!
         import mujoco  # noqa: F401
+
         from robots.rl.envs import libero  # noqa: F401
 
     def open_episode(
@@ -124,7 +127,9 @@ class LiberoBackend(WorkerBackend):
         suite = str(task["suite"])
         task_id = int(task["task"])
         seed = int(task["seed"])
-        variant = resolve_libero_type(suite, task.get("libero_type") or host.libero_type)
+        variant = resolve_libero_type(
+            suite, task.get("libero_type") or host.libero_type
+        )
         quality = getattr(host, "render_quality", "fast")
         cache_key = (variant, suite, task_id, quality)
 
@@ -499,6 +504,7 @@ class RoboLabBackend(WorkerBackend):
 
     def start(self, host: Any, *, scratch_dir: Path | None = None) -> None:
         import inspect
+
         from robots.robolab.episode_server import RoboLabEpisodeRuntime
 
         kwargs: dict[str, Any] = {
@@ -620,6 +626,39 @@ class RealDualFrankaBackend(WorkerBackend):
         )
 
 
+class RoboPaintBackend(WorkerBackend):
+    needs_scratch_dir: bool = True
+
+    def start(self, host: Any, *, scratch_dir: Path | None = None) -> None:
+        if scratch_dir is None:
+            raise ValueError("RoboPaint requires a worker scratch directory")
+        host.paint_scratch_dir = scratch_dir
+
+    def open_episode(
+        self,
+        host: Any,
+        task: dict[str, Any],
+        max_episode_steps: int,
+        *,
+        record_artifacts: bool = False,
+        output_dir: str | None = None,
+    ) -> Any:
+        from robots.rl.envs.robopaint import LocalRoboPaintEnv
+
+        return LocalRoboPaintEnv(
+            task,
+            host.paint_scratch_dir,
+            max_episode_steps=max_episode_steps,
+            record_artifacts=record_artifacts,
+            output_dir=output_dir,
+            port_base=host.port_base,
+            port_slot=host.port_slot,
+            port_stride=host.port_stride,
+            reward_endpoint=host.reward_endpoint,
+            reward_timeout_s=host.reward_timeout_s,
+        )
+
+
 def _check_robolab_eula() -> None:
     from robots.robolab.access import require_isaac_eula
 
@@ -693,7 +732,7 @@ def primitive_owner(environment: str) -> type[Any]:
     return get_env_spec(environment).load_primitives_cls()
 
 
-# Register all 7 built-in simulators in canonical order.
+# Register the built-in simulators in canonical order.
 for _spec in (
     EnvSpec(
         name="libero",
@@ -806,6 +845,18 @@ for _spec in (
         primitives_module="robots.rl.envs.real_dual_franka",
         primitives_cls_name="RealDualFrankaRLPrimitives",
         backend_cls=RealDualFrankaBackend,
+    ),
+    EnvSpec(
+        name="robopaint",
+        cameras=("overhead", "side"),
+        default_image_size=512,
+        resize_policy="always",
+        action_kind="painting",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(0.0, 0.0),
+        primitives_module="robots.rl.envs.robopaint",
+        primitives_cls_name="RoboPaintRLPrimitives",
+        backend_cls=RoboPaintBackend,
     ),
 ):
     register_env(_spec)
