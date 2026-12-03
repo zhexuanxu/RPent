@@ -264,7 +264,7 @@ def _reap_player_processes(handles: list[tuple[int, int]] | list[int]) -> None:
         for fd in pending:
             poller.register(fd, select.POLLIN)
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            deadline = time.monotonic() + (1.5 if sig == signal.SIGKILL else 1.0)
+            deadline = time.monotonic() + (5.0 if sig == signal.SIGKILL else 1.0)
             _reap_direct_children()
             for fd, _ in poller.poll(0):
                 pending.discard(fd)
@@ -702,6 +702,7 @@ class LocalRoboPaintEnv:
         self._action_failed = False
         self.attempt_actions = 0
         self.ark = None
+        _reap_direct_children()
         try:
             inputs = self.directory / "inputs"
             inputs.mkdir()
