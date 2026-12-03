@@ -211,8 +211,20 @@ def _player_sessions(directory: Path) -> set[_ProcessIdentity]:
     return leaders
 
 
-def _player_process_handles(sessions: set[_ProcessIdentity]) -> list[int]:
-    handles = []
+def _reap_direct_children() -> None:
+    """Reap any exited direct child processes (e.g. killed Unity players) to avoid zombies."""
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid <= 0:
+            return
+
+
+def _player_process_handles(sessions: set[_ProcessIdentity]) -> list[tuple[int, int]]:
+    _reap_direct_children()
+    handles: list[tuple[int, int]] = []
     try:
         for pid in _process_ids() if sessions else ():
             current = _process_identity(pid)
@@ -227,43 +239,66 @@ def _player_process_handles(sessions: set[_ProcessIdentity]) -> list[int]:
             except ProcessLookupError:
                 continue
             if _process_identity(pid) == current:
-                handles.append(fd)
+                handles.append((pid, fd))
             else:
                 os.close(fd)
         return handles
     except BaseException:
-        for fd in handles:
+        for _, fd in handles:
             os.close(fd)
         raise
 
 
-def _reap_player_processes(handles: list[int]) -> None:
-    """Signal pinned players and wait until their handles report exit."""
+def _reap_player_processes(handles: list[tuple[int, int]] | list[int]) -> None:
+    """Signal pinned players, reap direct child zombies, and wait until exit."""
     if not handles:
+        _reap_direct_children()
         return
-    pending = set(handles)
+    pairs: list[tuple[int | None, int]] = [
+        item if isinstance(item, tuple) else (None, item) for item in handles
+    ]
+    fd_to_pid = {fd: pid for pid, fd in pairs}
+    pending = set(fd_to_pid)
     poller = select.poll()
     try:
-        for fd in handles:
+        for fd in pending:
             poller.register(fd, select.POLLIN)
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            deadline = time.monotonic() + 1.0
+            deadline = time.monotonic() + (1.5 if sig == signal.SIGKILL else 1.0)
+            _reap_direct_children()
             for fd, _ in poller.poll(0):
                 pending.discard(fd)
                 poller.unregister(fd)
-            for fd in pending:
+            for fd in list(pending):
+                pid = fd_to_pid[fd]
+                if pid is not None and _process_identity(pid) is None:
+                    pending.discard(fd)
+                    poller.unregister(fd)
+                    continue
                 try:
                     signal.pidfd_send_signal(fd, sig)
                 except ProcessLookupError:
-                    pass
-            while pending and (remaining := deadline - time.monotonic()) > 0:
-                for fd, _ in poller.poll(max(1, round(remaining * 1000))):
                     pending.discard(fd)
                     poller.unregister(fd)
+            while pending and (remaining := deadline - time.monotonic()) > 0:
+                _reap_direct_children()
+                for fd, _ in poller.poll(min(100, max(1, round(remaining * 1000)))):
+                    pending.discard(fd)
+                    poller.unregister(fd)
+                for fd in list(pending):
+                    pid = fd_to_pid[fd]
+                    if pid is not None and _process_identity(pid) is None:
+                        pending.discard(fd)
+                        poller.unregister(fd)
+        _reap_direct_children()
+        for fd in list(pending):
+            pid = fd_to_pid[fd]
+            if pid is not None and _process_identity(pid) is None:
+                pending.discard(fd)
         if pending:
             raise RuntimeError(f"{len(pending)} Unity processes did not exit")
     finally:
-        for fd in handles:
+        for _, fd in pairs:
             os.close(fd)
 
 
