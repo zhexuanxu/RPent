@@ -502,7 +502,7 @@ class SimPoolManager:
                         start_new_session=True,
                     )
             ready_timeout_s = float(
-                os.environ.get("RPENT_WORKER_READY_TIMEOUT_S", "300.0")
+                os.environ.get("RPENT_WORKER_READY_TIMEOUT_S", "600.0")
             )
             deadline = loop.time() + ready_timeout_s
             while not waiter.done():
@@ -571,23 +571,41 @@ class SimPoolManager:
 
     def _cleanup_worker_process(self, handle: _WorkerHandle) -> None:
         if handle.proc is not None and handle.proc.poll() is None:
+            pid = getattr(handle.proc, "pid", None)
+            wait_fn = getattr(handle.proc, "wait", None)
+            # Send SIGTERM first so IsaacSim/Carbonite can release POSIX named
+            # semaphores (/dev/shm/sem.carbonite-sharedmemory) before SIGKILL.
             try:
-                pid = getattr(handle.proc, "pid", None)
                 if isinstance(pid, int) and pid > 0 and os.name == "posix":
                     try:
-                        os.killpg(pid, signal.SIGKILL)
+                        os.killpg(pid, signal.SIGTERM)
                     except OSError:
-                        handle.proc.kill()
+                        handle.proc.terminate()
                 else:
-                    handle.proc.kill()
+                    handle.proc.terminate()
             except ProcessLookupError:
                 pass
-            wait_fn = getattr(handle.proc, "wait", None)
             if callable(wait_fn):
                 try:
-                    wait_fn(timeout=15)
+                    wait_fn(timeout=3.0)
                 except Exception:
                     pass
+            if handle.proc.poll() is None:
+                try:
+                    if isinstance(pid, int) and pid > 0 and os.name == "posix":
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                        except OSError:
+                            handle.proc.kill()
+                    else:
+                        handle.proc.kill()
+                except ProcessLookupError:
+                    pass
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=15)
+                    except Exception:
+                        pass
         if handle.slot is not None:
             from robots.rl.envs.robopaint import cleanup_killed_worker
 
