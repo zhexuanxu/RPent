@@ -347,11 +347,15 @@ def _arm_target(env, robot, value, env_idx: int = 0) -> list[float]:
     limits = articulation.data.joint_pos_limits[env_idx, robot.arm_joint_indices]
     if hasattr(limits, "detach"):
         limits = limits.detach().cpu().numpy()
-    limits = np.asarray(limits)
+    limits = np.asarray(limits, dtype=np.float64)
     if limits.shape != (len(target), 2) or not np.isfinite(limits).all():
         raise ValueError("articulation joint limits are invalid")
-    if np.any(target < limits[:, 0]) or np.any(target > limits[:, 1]):
+    # CuRobo plans in float32 and can overshoot articulation limits by ~1e-6..1e-5 rad.
+    # Clamp sub-1e-4 rad numerical boundary overshoots while still rejecting real violations.
+    tol = 1e-4
+    if np.any(target < limits[:, 0] - tol) or np.any(target > limits[:, 1] + tol):
         raise ValueError("arm_qpos exceeds articulation joint limits")
+    target = np.clip(target, limits[:, 0], limits[:, 1])
     return target.tolist()
 
 
@@ -394,8 +398,13 @@ def _motion_state(env, env_idx: int = 0) -> dict:
 
         state[f"{arm}_eef_pose"] = _finite_vector(pose, 7, "eef pose").tolist()
         state[f"{arm}_gripper"] = float(normalized(real))
-        pad_cal = getattr(env, "_rpent_finger_pad_cal", None)
-        if pad_cal and arm in pad_cal:
+        raw_pad_cal = getattr(env, "_rpent_finger_pad_cal", None)
+        pad_cal = (
+            raw_pad_cal.get(env_idx)
+            if isinstance(raw_pad_cal, dict) and env_idx in raw_pad_cal
+            else raw_pad_cal
+        )
+        if isinstance(pad_cal, dict) and arm in pad_cal:
             from robots.rl.geometry import pose_matrix
 
             finger_links, pad_offsets = pad_cal[arm]

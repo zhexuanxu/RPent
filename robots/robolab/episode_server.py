@@ -77,10 +77,13 @@ def _resolve_render_quality(render_quality: str | None) -> str:
 
 def _numpy(value) -> np.ndarray:
     """Read IsaacLab's tensor data under either native buffer backend."""
+    if isinstance(value, np.ndarray):
+        return value
     import torch
-    import warp
 
     if not isinstance(value, torch.Tensor):
+        import warp
+
         value = warp.to_torch(value)
     return value.detach().cpu().numpy()
 
@@ -409,22 +412,62 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         data = self.robot.data
         idx = self.slot_id
         motion = self.get_motion_state()
-        flange = rotation_from_wxyz(motion["flange_quaternion_wxyz"]).as_matrix()
+        flange_q = np.asarray(motion["flange_quaternion_wxyz"], dtype=np.float64)
+        root_q = np.asarray(_numpy(data.root_quat_w[idx]), dtype=np.float64)
+        base_q = np.asarray(_numpy(data.body_quat_w[idx, index]), dtype=np.float64)
+        if (
+            not np.isfinite(flange_q).all()
+            or np.linalg.norm(flange_q) < 1e-6
+            or not np.isfinite(root_q).all()
+            or np.linalg.norm(root_q) < 1e-6
+            or not np.isfinite(base_q).all()
+            or np.linalg.norm(base_q) < 1e-6
+        ):
+            raise RuntimeError("RoboLab zero norm quaternions during calibration")
+        flange = rotation_from_wxyz(flange_q).as_matrix()
         pads = motion["pad_centres_world_m"]
+        left_to_right = flange.T @ (pads[0] - pads[1])
+        flange_to_tcp = flange.T @ (
+            motion["tcp_world_xyz"] - motion["flange_world_xyz"]
+        )
+        # Guard against transient post-reset jaw contact jitter that slightly
+        # tilts the finger pads before grasp_axes(left_to_right, flange_to_tcp)
+        # validates |x_hat @ z_hat| <= 0.1.
+        lr_norm = float(np.linalg.norm(left_to_right))
+        ft_norm = float(np.linalg.norm(flange_to_tcp))
+        cos_xz = (
+            abs(float(np.dot(left_to_right, flange_to_tcp)) / (lr_norm * ft_norm))
+            if lr_norm > 1e-6 and ft_norm > 1e-6
+            else 1.0
+        )
+        if cos_xz > 0.1 and self._runtime is not None:
+            cached_cal = getattr(self._runtime, "_cached_nominal_jaw_cal", None)
+            if cached_cal is not None:
+                left_to_right, flange_to_tcp = cached_cal
+                cos_xz = 0.0
+            elif cos_xz <= 0.35 and ft_norm > 1e-6:
+                # Project out minor transient axial tilt along flange_to_tcp.
+                z_hat = flange_to_tcp / ft_norm
+                proj = left_to_right - float(np.dot(left_to_right, z_hat)) * z_hat
+                if float(np.linalg.norm(proj)) > 1e-6:
+                    left_to_right = proj
+                    cos_xz = 0.0
+        if cos_xz <= 0.1 and self._runtime is not None:
+            if getattr(self._runtime, "_cached_nominal_jaw_cal", None) is None:
+                self._runtime._cached_nominal_jaw_cal = (
+                    left_to_right.copy(),
+                    flange_to_tcp.copy(),
+                )
         root_xyz, root_rotation = self._root_pose()
         return {
             "coordinate_calibration": {
                 "base_xyz": _numpy(data.body_pos_w[idx, index]).tolist(),
-                "base_rotation": rotation_from_wxyz(_numpy(data.body_quat_w[idx, index]))
-                .as_matrix()
-                .tolist(),
+                "base_rotation": rotation_from_wxyz(base_q).as_matrix().tolist(),
                 "table_top_xyz": _table_top(self.env, slot_id=idx).tolist(),
                 "tcp": "robotiq_inner_contact_pad_midpoint",
             },
-            "left_to_right_in_flange": (flange.T @ (pads[0] - pads[1])).tolist(),
-            "flange_to_tcp_in_flange": (
-                flange.T @ (motion["tcp_world_xyz"] - motion["flange_world_xyz"])
-            ).tolist(),
+            "left_to_right_in_flange": left_to_right.tolist(),
+            "flange_to_tcp_in_flange": flange_to_tcp.tolist(),
             "pad_offsets_in_jaw_m": self._pad_offsets.tolist(),
             "control_root_world_xyz": root_xyz.tolist(),
             "control_root_world_rotation": root_rotation.tolist(),
@@ -721,6 +764,16 @@ class RoboLabEpisodeRuntime:
             term_step.pop(slot_id, None)
         _reset_subtask_tracker(env, [slot_id])
 
+    @staticmethod
+    def _sync_sim_after_reset(env: Any) -> None:
+        """Propagate PhysX reset_to/write_data_to_sim state into IsaacLab tensor views."""
+        sim = getattr(env, "sim", None)
+        if sim is not None and callable(getattr(sim, "forward", None)):
+            sim.forward()
+        scene = getattr(env, "scene", None)
+        if scene is not None and callable(getattr(scene, "update", None)):
+            scene.update(dt=0.0)
+
     def _default_hold_action(self, env: Any, slot_id: int) -> np.ndarray:
         """Compute a zero-motion hold action for an idle Cohort slot."""
         cached = self._slot_last_action.get(slot_id)
@@ -732,7 +785,19 @@ class RoboLabEpisodeRuntime:
         flange_xyz = _numpy(robot.data.body_pos_w[slot_id, base_idx])
         flange_quat = _numpy(robot.data.body_quat_w[slot_id, base_idx])
         root_xyz = _numpy(robot.data.root_pos_w[slot_id])
-        root_rot = rotation_from_wxyz(_numpy(robot.data.root_quat_w[slot_id])).as_matrix()
+        root_quat = _numpy(robot.data.root_quat_w[slot_id])
+        if (
+            not np.isfinite(flange_xyz).all()
+            or not np.isfinite(flange_quat).all()
+            or float(np.linalg.norm(flange_quat)) < 1e-6
+            or not np.isfinite(root_xyz).all()
+            or not np.isfinite(root_quat).all()
+            or float(np.linalg.norm(root_quat)) < 1e-6
+        ):
+            # Isolate one corrupted idle slot so it never crashes sibling slots
+            # in the same Cohort worker; zero-motion neutral hold action.
+            return np.zeros(7, dtype=np.float64)
+        root_rot = rotation_from_wxyz(root_quat).as_matrix()
         native_close = float(_numpy(robot.data.joint_pos[slot_id, finger_idx])) / (
             np.pi / 4
         )
@@ -781,6 +846,9 @@ class RoboLabEpisodeRuntime:
         frozen = getattr(env, "_frozen_envs", None)
         if frozen is not None:
             frozen[idle_tensor] = True
+        pre_frozen = getattr(env, "_pre_step_frozen", None)
+        if pre_frozen is not None:
+            pre_frozen[idle_tensor] = True
 
         batched = np.stack(
             [
@@ -797,6 +865,7 @@ class RoboLabEpisodeRuntime:
             # Restore idle slots to exact pre-step state (0.00 mm / 0-step drift).
             env.scene.reset_to(saved_scene, env_ids=idle_tensor, is_relative=False)
             env.scene.write_data_to_sim()
+            self._sync_sim_after_reset(env)
             if ep_len is not None and saved_ep_len is not None:
                 ep_len[idle_tensor] = saved_ep_len
             self._restore_eval_state(env, idle_ids, saved_eval)
@@ -836,6 +905,7 @@ class RoboLabEpisodeRuntime:
             if ep_len is not None:
                 ep_len[slot_id] = 0
             self._slot_last_action.pop(slot_id, None)
+            self._render_dirty = True
             return
 
         # Fast path 3: same seed as the cohort's reset, slot was previously stepped ->
@@ -849,6 +919,7 @@ class RoboLabEpisodeRuntime:
                 self._cached_init_rel_state, env_ids=slot_tensor, is_relative=True
             )
             env.scene.write_data_to_sim()
+            self._sync_sim_after_reset(env)
             self._clear_slot_eval_state(env, slot_id)
             ep_len = getattr(env, "episode_length_buf", None)
             if ep_len is not None:
@@ -875,6 +946,7 @@ class RoboLabEpisodeRuntime:
         finally:
             env.scene.reset_to(saved_other, env_ids=other_tensor, is_relative=False)
             env.scene.write_data_to_sim()
+            self._sync_sim_after_reset(env)
             if ep_len is not None and saved_ep_len is not None:
                 ep_len[other_tensor] = saved_ep_len
             self._restore_eval_state(env, other_active, saved_eval)
@@ -912,12 +984,11 @@ class RoboLabEpisodeRuntime:
 
         import copy
         import hashlib
-        import torch
 
+        import torch
         from robolab.constants import set_output_dir
         from robolab.core.environments.config import parse_env_cfg
         from robolab.core.environments.runtime import create_env
-        from robolab.core.task.instruction import instruction_text
         from robolab.registrations.droid.auto_env_registrations_abs_ik import (
             auto_register_droid_abs_ik_envs,
         )

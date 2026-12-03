@@ -259,7 +259,13 @@ class RoboDojoRLPrimitives(RecordedPerception):
         batch_fn = getattr(self.env, "step_joint_trajectory", None)
         if callable(batch_fn):
             self._check_cancelled()
-            receipt = self._native_call(batch_fn, arm, updates, render=False)
+            receipt = self._native_call(
+                batch_fn,
+                arm,
+                updates,
+                expected_step=self.env_steps,
+                render=False,
+            )
             self._ingest_status(receipt.get("episode_status"))
             stop_reason = (
                 "rejected"
@@ -458,6 +464,19 @@ class RoboDojoRLPrimitives(RecordedPerception):
                 self._native_call(self.env.get_motion_state)[f"{arm}_gripper"]
             )
             current = float(np.clip(measured_start, 0.0, 1.0))
+            if abs(current - float(opening)) <= 0.02:
+                out = {
+                    "arm": arm,
+                    "opening": round(current, 3),
+                    "opening_error": round(float(opening - current), 3),
+                    "env_steps": 0,
+                    "status": "reached",
+                    "completed": True,
+                    "stop_reason": "completed",
+                }
+                if opening == 0:
+                    out["grasp_status"] = "unverified"
+                return ToolResult(data=out)
             values = np.linspace(current, float(opening), 11)[1:]
             result = self._run_trajectory_updates(
                 arm, [{"gripper": float(v)} for v in values]

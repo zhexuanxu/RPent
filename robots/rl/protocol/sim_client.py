@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import random
 from typing import Any
 
@@ -195,13 +196,18 @@ class SimPoolClient:
         session_id: str,
         name: str,
         arguments: dict[str, Any],
+        *,
+        finalize: bool = False,
     ) -> tuple[dict[str, Any], list[bytes]]:
-        """Execute a single tool call over zero-Base64 binary HTTP."""
+        """Execute a single tool call or evaluator finalization over binary HTTP."""
         url = f"{endpoint.rstrip('/')}/sessions/{session_id}/execute"
+        payload: dict[str, Any] = {"name": name, "arguments": arguments}
+        if finalize:
+            payload["finalize"] = True
         try:
             resp = await self._client.post(
                 url,
-                json={"name": name, "arguments": arguments},
+                json=payload,
                 headers={"Accept": BINARY_EXECUTE_MEDIA_TYPE},
             )
             return _decode_response(resp, kind="tool_infrastructure")
@@ -209,6 +215,35 @@ class SimPoolClient:
             raise SimPoolClientError(
                 f"SimPoolServer execute failed ({name}): {type(exc).__name__}: {exc}",
                 kind="tool_infrastructure",
+            ) from exc
+
+    async def finalize_episode(
+        self, endpoint: str, session_id: str
+    ) -> tuple[str, int, bool]:
+        """Collect the case verifier's verdict, control steps, and truncation flag."""
+        try:
+            receipt, _ = await self.execute(
+                endpoint, session_id, "finish", {}, finalize=True
+            )
+            if error := receipt.get("infrastructure_error"):
+                raise ValueError(f"Verifier reported an infrastructure error: {error}")
+            terminal = json.loads(receipt["text"])
+            verdict = terminal["verdict"]
+            steps = terminal["env_steps"]
+            truncated = receipt["truncated"]
+            if (
+                receipt.get("done") is not True
+                or verdict not in {"success", "failure", "inconclusive"}
+                or receipt.get("success") is not (verdict == "success")
+                or type(steps) is not int
+                or steps < 0
+                or not isinstance(truncated, bool)
+            ):
+                raise ValueError("Expected a valid native terminal verdict")
+            return verdict, steps, truncated
+        except (SimPoolClientError, ValueError, TypeError, KeyError) as exc:
+            raise SimPoolClientError(
+                f"Final verification failed: {exc}", kind="verify"
             ) from exc
 
     async def close_session(self, endpoint: str, session_id: str) -> None:

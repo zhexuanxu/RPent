@@ -69,8 +69,20 @@ class WorkerBackend:
         """Release one active Cohort slot on a multi-slot backend."""
         del host, session_id
 
+    def toolkit_options(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Return environment-specific toolkit options from the task request."""
+        return {}
+
     def close_episode(self, host: Any) -> None:
         """Release per-episode runtime state (called before generic env/daemon cleanup)."""
+
+    @property
+    def retained_case(self) -> str | None:
+        """Return the case a worker can reset without opening a new runtime."""
+        return None
+
+    def evict_idle(self) -> None:
+        """Release a retained episode runtime without stopping the worker."""
 
     def shutdown(self, host: Any) -> None:
         """Release worker-lifetime runtime state."""
@@ -659,6 +671,100 @@ class RoboPaintBackend(WorkerBackend):
         )
 
 
+class RoboUniverseBackend(WorkerBackend):
+    """Open official RoboUniverse episodes in an isolated simulator interpreter."""
+
+    needs_scratch_dir: bool = True
+
+    def __init__(self) -> None:
+        self._scratch_dir: Path | None = None
+        self._session: Any = None
+
+    @property
+    def retained_case(self) -> str | None:
+        return self._session.reusable_case if self._session is not None else None
+
+    def evict_idle(self) -> None:
+        session, self._session = self._session, None
+        if session is not None:
+            session.close()
+
+    def close_episode(self, host: Any) -> None:
+        if self._session is not None and host._env is self._session:
+            if self.retained_case is not None:
+                host._env = None
+            else:
+                self._session = None
+
+    def shutdown(self, host: Any) -> None:
+        self.evict_idle()
+
+    def start(self, host: Any, *, scratch_dir: Path | None = None) -> None:
+        del host
+        self._scratch_dir = scratch_dir
+
+    def open_episode(
+        self,
+        host: Any,
+        task: dict[str, Any],
+        max_episode_steps: int,
+        *,
+        record_artifacts: bool = False,
+        output_dir: str | None = None,
+    ) -> Any:
+        from robots.rl.robouniverse.runtime import RoboUniverseSession
+
+        data_root = host.assets_path or os.environ.get("ROBOUNIVERSE_DATA_ROOT")
+        rlinf_root = os.environ.get("ROBOUNIVERSE_RLINF_ROOT")
+        sim_python = os.environ.get("ROBOUNIVERSE_SIM_PYTHON")
+        if not data_root or not rlinf_root or not sim_python:
+            raise ValueError(
+                "RoboUniverse needs --assets-path or ROBOUNIVERSE_DATA_ROOT, "
+                "ROBOUNIVERSE_RLINF_ROOT, and ROBOUNIVERSE_SIM_PYTHON"
+            )
+        reuse = task.get("reuse_runtime") is True and not record_artifacts
+        if (
+            reuse
+            and self.retained_case == task.get("case")
+            and self._session is not None
+        ):
+            try:
+                self._session.reopen(task, max_episode_steps)
+            except BaseException:
+                self.evict_idle()
+                raise
+            return self._session
+
+        self.evict_idle()
+        if task.get("_require_reuse") is True:
+            raise RuntimeError("Retained simulator process exited before reuse")
+        session = RoboUniverseSession(
+            task,
+            max_episode_steps,
+            data_root=data_root,
+            rlinf_root=rlinf_root,
+            sim_python=sim_python,
+            gpu=host.gpu,
+            output_dir=Path(output_dir) / "native"
+            if record_artifacts and output_dir
+            else None,
+            scratch_parent=self._scratch_dir,
+        )
+        if reuse:
+            self._session = session
+        return session
+
+    def toolkit_options(self, task: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "joint_target_ticks": task.get("joint_target_ticks", 1),
+            "confirm_finish": task.get("confirm_finish", False),
+        }
+
+    def extract_init_state_id(self, task: dict[str, Any], env: Any) -> int:
+        del task
+        return env.get_env_meta()["seed"]
+
+
 def _check_robolab_eula() -> None:
     from robots.robolab.access import require_isaac_eula
 
@@ -688,6 +794,8 @@ class EnvSpec:
     merge_action_result_fields: bool = True
     default_max_turns: int = 40
     pre_serve_check: Callable[[], None] | None = None
+    finalize_on_exit: bool = False
+    custom_system_prompt: bool = False
 
     def load_primitives_cls(self) -> type[Any]:
         module = importlib.import_module(self.primitives_module)
@@ -821,6 +929,20 @@ for _spec in (
         primitives_module="robots.rl.envs.maniskill",
         primitives_cls_name="ManiSkillRLPrimitives",
         backend_cls=ManiSkillBackend,
+    ),
+    EnvSpec(
+        name="robouniverse",
+        cameras=("external", "wrist"),
+        default_image_size=512,  # 4:3 -> 512x384 aligned with Harness v2 visual scale
+        resize_policy="always",
+        action_kind="dynamic",
+        gpu_mode="cuda",
+        default_vram_policy_gb=(10.0, 8.0),
+        primitives_module="robots.rl.envs.robouniverse",
+        primitives_cls_name="RoboUniverseRLPrimitives",
+        backend_cls=RoboUniverseBackend,
+        finalize_on_exit=True,
+        custom_system_prompt=True,
     ),
     EnvSpec(
         name="real_franka",

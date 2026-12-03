@@ -25,6 +25,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, PositiveInt
 
+from robots.rl.envs.registry import get_env_spec
 from robots.rl.pool.manager import SimPoolManager
 from robots.rl.pool.router import SimPoolRouter, _wants_binary
 from robots.rl.pool.vram import SimPoolCapacityError
@@ -59,6 +60,7 @@ def _open_payload(req: OpenRequest, environment: str) -> dict[str, Any]:
 class ExecuteRequest(BaseModel):
     name: str
     arguments: dict[str, Any] = {}
+    finalize: bool = False
 
 
 def _encode_image_response(result: dict[str, Any], accept: str) -> Any:
@@ -168,8 +170,21 @@ def create_app(manager: SimPoolManager) -> FastAPI:
 
     @app.post("/sessions/{session_id}/execute")
     async def execute(session_id: str, req: ExecuteRequest, request: Request):
+        if req.finalize and (
+            not get_env_spec(manager.environment).finalize_on_exit
+            or req.name != "finish"
+            or req.arguments
+        ):
+            raise HTTPException(
+                status_code=422, detail="Invalid evaluator finish request"
+            )
         try:
-            result = await manager.execute(session_id, req.name, req.arguments)
+            if req.finalize:
+                result = await manager.execute(
+                    session_id, req.name, req.arguments, finalize=True
+                )
+            else:
+                result = await manager.execute(session_id, req.name, req.arguments)
         except asyncio.CancelledError as exc:
             raise HTTPException(status_code=499, detail=str(exc)) from exc
         except WorkerInfrastructureError as exc:

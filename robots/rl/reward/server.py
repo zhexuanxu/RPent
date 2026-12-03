@@ -207,7 +207,7 @@ def main() -> None:
     parser.add_argument("--siglip-model", default=SIGLIP_MODEL)
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--concurrency", type=int, default=1)
-    parser.add_argument("--max-pending", type=int, default=8)
+    parser.add_argument("--max-pending", type=int, default=256)
     args = parser.parse_args()
 
     try:

@@ -367,6 +367,8 @@ class Sim2RealPerturber:
             _seed_uint32(f"{self._episode_seed}:step{step_idx}:{camera}")
         )
         new_rgb = self._perturb_rgb(raw_rgb, rng)
+        if world_or_depth is None:
+            return new_rgb, None, calibration
         arr = np.asarray(world_or_depth)
         if arr.ndim == 2:
             new_depth, new_cal = self._perturb_depth(camera, arr, calibration, rng)

@@ -24,12 +24,12 @@ light-blue-looking X=0.278 m Y=0.254 m Z=0.078 m
 
 Heights. Travel and turn at 0.160 m or higher. Set flange Z to 0.084 m–0.090 m for fine lines (about 0.012 m–0.016 m wide), 0.075 m–0.080 m for medium lines (about 0.019 m–0.022 m wide), or 0.064 m–0.070 m for wide fills (about 0.024 m–0.028 m wide). Flange Z of 0.060 m or lower triggers `contact_protection`. Stay within the painting ranges. If contact protection stops a batch, hold X and Y fixed and slowly lift the flange straight up by 0.020 m before resuming.
 
-Cameras. In the overhead view up is +X and left is +Y. In the side view near the opening pose, +X points upper left, +Y lower left and +Z mostly up. Use `view_env` to inspect either camera without moving. Use the side view when you need to check the approach height.
+Cameras. All opening views (reference, overhead and side) are already provided at episode start—do not spend turn 1 calling `view_env`. In the overhead view up is +X and left is +Y. In the side view near the opening pose, +X points upper left, +Y lower left and +Z mostly up. Use `view_env` to inspect either camera without moving (older reasoning or camera images may be removed by history compaction). Use the side view when you need to check the approach height.
 
 Drawing routine.
 1. Plan one batch at a time from the painted mark. Pack 8 to 16 waypoints into each batch when the {batch}-waypoint limit allows it. Budget 0.8 s to 2.0 s for long travel legs and 0.15 s to 0.5 s for short strokes. Keep each batch within 20 s and end it with a lift back to 0.160 m.
 2. Fill a large background first with one or two long serpentine sweeps, then draw the subject, then the details. Dip again only when the colour changes.
-3. Call `submit_painting` by itself once the picture is ready. If the brush stalls or the movement budget runs low, submit the marks already on the paper for scoring.
+3. Call `submit_painting` by itself once the picture is ready. NEVER stop calling tools or emit a plain-text final reply; you MUST call `submit_painting` to score your canvas (stopping without `submit_painting` scores 0.0). If the brush stalls or the movement budget runs low, submit the marks already on the paper for scoring.
 
 Each turn, briefly plan only the next one or two stroke batches. Keep reasoning short and leave the remaining coordinates for later turns.
 

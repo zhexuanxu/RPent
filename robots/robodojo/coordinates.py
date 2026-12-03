@@ -170,7 +170,7 @@ def calibrate(env, env_idx: int = 0):
             "native_link": robot.ee_link_name,
             "method": "loaded_collision_inner_faces",
         }
-    env._rpent_finger_pad_cal = {
+    slot_pad_cal = {
         arm: (
             tools[arm]["finger_links"],
             [
@@ -180,6 +180,13 @@ def calibrate(env, env_idx: int = 0):
         )
         for arm in ("left", "right")
     }
+    existing_cal = getattr(env, "_rpent_finger_pad_cal", None)
+    if not isinstance(existing_cal, dict) or not all(
+        isinstance(k, int) for k in existing_cal
+    ):
+        existing_cal = {}
+    existing_cal[int(env_idx)] = slot_pad_cal
+    env._rpent_finger_pad_cal = existing_cal
     support, top = _support_surface(stage, env.scene_manager, env_idx=env_idx)
     frame = mounting_calibration(
         mounts["left"], mounts["right"], top, support_surface=support

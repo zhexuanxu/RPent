@@ -28,7 +28,6 @@ import numpy as np
 import pytest
 import yaml
 
-
 RPENT_ROOT = Path(__file__).resolve().parents[4]
 
 
@@ -197,7 +196,8 @@ def test_robodojo_cohort8_reward_manager_isolation_and_score_normalization():
         _snapshot_reward_manager_slots,
     )
 
-    fn = lambda x: x + 1
+    def fn(x):
+        return x + 1
     fp = SimpleNamespace(
         pre_state=[{"s": 0}, {"s": 0}],
         robot_origin_endpose=[np.zeros(7), np.zeros(7)],

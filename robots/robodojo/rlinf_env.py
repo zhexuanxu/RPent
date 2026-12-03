@@ -1034,8 +1034,11 @@ class RoboDojoEpisodeRuntime:
         self._slot_stepped: set[int] = set()
         self._cached_init_key: tuple[int, int, bool] | None = None
         self._cached_init_rel_state: dict[str, Any] | None = None
+        self._cached_slot_init_states: dict[int, dict[str, Any]] = {}
         self._cached_init_prev_ctrl: dict[str, Any] | None = None
+        self._cached_slot_init_prev_ctrl: dict[int, dict[str, Any]] = {}
         self._cached_init_reward_state: dict[str, Any] | None = None
+        self._cached_slot_init_reward_states: dict[int, Any] = {}
 
     @property
     def env(self) -> Any:
@@ -1082,6 +1085,15 @@ class RoboDojoEpisodeRuntime:
             scene.update(dt=0.0)
         self._render_dirty = False
 
+    @staticmethod
+    def _sync_sim_after_reset(env: Any, scene: Any) -> None:
+        """Flush PhysX reset_to/write_data_to_sim updates into IsaacLab tensor views."""
+        sim_ctx = _isaac_sim_ctx(env)
+        if sim_ctx is not None and callable(getattr(sim_ctx, "forward", None)):
+            sim_ctx.forward()
+        if scene is not None and callable(getattr(scene, "update", None)):
+            scene.update(dt=0.0)
+
     def _reset_scene_all(
         self,
         *,
@@ -1114,15 +1126,28 @@ class RoboDojoEpisodeRuntime:
         scene = _isaac_scene(env)
         self._slot_stepped.clear()
         self._cached_init_key = (int(layout), int(seed), bool(random_mode))
-        slot0 = torch.tensor([0], dtype=torch.long, device=_scene_device(env, scene))
-        self._cached_init_rel_state = _slice_scene_state(
-            scene.get_state(is_relative=True), slot0
-        )
+        dev = _scene_device(env, scene)
+        full_rel_state = scene.get_state(is_relative=True)
+        slot0 = torch.tensor([0], dtype=torch.long, device=dev)
+        self._cached_init_rel_state = _slice_scene_state(full_rel_state, slot0)
+        self._cached_slot_init_states = {
+            i: _slice_scene_state(
+                full_rel_state, torch.tensor([i], dtype=torch.long, device=dev)
+            )
+            for i in range(self._scene_num_envs)
+        }
         self._cached_init_prev_ctrl = deepcopy(
             env.robot_manager.control_manager.prev_control[0]
         )
-        init_rm_snaps = _snapshot_reward_manager_slots(env, [0])
+        self._cached_slot_init_prev_ctrl = {
+            i: deepcopy(env.robot_manager.control_manager.prev_control[i])
+            for i in range(self._scene_num_envs)
+        }
+        init_rm_snaps = _snapshot_reward_manager_slots(
+            env, list(range(self._scene_num_envs))
+        )
         self._cached_init_reward_state = init_rm_snaps.get(0)
+        self._cached_slot_init_reward_states = dict(init_rm_snaps)
         self._render_dirty = True
 
     def get_slot_status(self, slot_id: int) -> dict[str, Any]:
@@ -1149,23 +1174,29 @@ class RoboDojoEpisodeRuntime:
 
         env = self._env
         scene = _isaac_scene(env)
-        if self._cached_init_rel_state is None:
+        slot_state = self._cached_slot_init_states.get(
+            slot_id, self._cached_init_rel_state
+        )
+        if slot_state is None:
             raise RuntimeError("Cached RoboDojo initial state unavailable")
         slot_tensor = torch.tensor(
             [slot_id], dtype=torch.long, device=_scene_device(env, scene)
         )
-        scene.reset_to(
-            self._cached_init_rel_state, env_ids=slot_tensor, is_relative=True
-        )
+        scene.reset_to(slot_state, env_ids=slot_tensor, is_relative=True)
         scene.write_data_to_sim()
-        if self._cached_init_prev_ctrl is not None:
+        self._sync_sim_after_reset(env, scene)
+        prev_ctrl = self._cached_slot_init_prev_ctrl.get(
+            slot_id, self._cached_init_prev_ctrl
+        )
+        if prev_ctrl is not None:
             env.robot_manager.control_manager.prev_control[slot_id] = deepcopy(
-                self._cached_init_prev_ctrl
+                prev_ctrl
             )
-        if self._cached_init_reward_state is not None:
-            _restore_reward_manager_slots(
-                env, {slot_id: self._cached_init_reward_state}
-            )
+        rm_state = self._cached_slot_init_reward_states.get(
+            slot_id, self._cached_init_reward_state
+        )
+        if rm_state is not None:
+            _restore_reward_manager_slots(env, {slot_id: rm_state})
         env.take_action_cnt[slot_id] = 0
         env.end_flag[slot_id] = False
         env.success[slot_id] = True
@@ -1295,7 +1326,8 @@ class RoboDojoEpisodeRuntime:
         self._slot_stepped.add(slot_id)
         try:
             with _suppress_sim_render(env, enabled=True):
-                for q, g in validated:
+                n_updates = len(validated)
+                for idx, (q, g) in enumerate(validated):
                     cur_step = int(env.take_action_cnt[slot_id])
                     if cur_step >= int(env.step_lim) or bool(env.end_flag[slot_id]):
                         break
@@ -1308,7 +1340,9 @@ class RoboDojoEpisodeRuntime:
                     control = _control_info_from_action(env, flat_action, action_type)
                     env.take_action_cnt[slot_id] += 1
                     env.apply_target(control, slot_id)
-                    if bool(env.is_success(env_idx=slot_id)):
+                    if (
+                        (idx + 1) % 5 == 0 or idx == n_updates - 1
+                    ) and bool(env.is_success(env_idx=slot_id)):
                         break
         finally:
             if idle_tensor is not None and saved_scene is not None:
@@ -1316,6 +1350,7 @@ class RoboDojoEpisodeRuntime:
                     saved_scene, env_ids=idle_tensor, is_relative=False
                 )
                 scene.write_data_to_sim()
+                self._sync_sim_after_reset(env, scene)
                 ep_len = _isaac_ep_len_buf(env)
                 if ep_len is not None and saved_ep_len is not None:
                     ep_len[idle_tensor] = saved_ep_len
@@ -1379,9 +1414,11 @@ class RoboDojoEpisodeRuntime:
             slot_id = free_slots[0]
             init_key = (int(layout), int(seed), bool(random_mode))
             if (
-                not random_mode
-                and self._cached_init_key == init_key
-                and self._cached_init_rel_state is not None
+                self._cached_init_key == init_key
+                and (
+                    slot_id in self._cached_slot_init_states
+                    or self._cached_init_rel_state is not None
+                )
             ):
                 if slot_id in self._slot_stepped:
                     self._restore_slot_initial(slot_id)
@@ -1389,6 +1426,7 @@ class RoboDojoEpisodeRuntime:
                     self._env.take_action_cnt[slot_id] = 0
                     self._env.end_flag[slot_id] = False
                     self._env.success[slot_id] = True
+                    self._render_dirty = True
             elif not self._slot_to_session:
                 self._reset_scene_all(
                     task_name=task_name,

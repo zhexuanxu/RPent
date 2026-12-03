@@ -828,6 +828,7 @@ def test_multi_slot_close_queues_bg_and_never_kills_on_lock_timeout() -> None:
     import inspect
     import time
     from types import SimpleNamespace
+
     from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
     from robots.rl.protocol.sim_client import SimPoolClient
 
@@ -916,6 +917,7 @@ def test_multi_slot_close_queues_bg_and_never_kills_on_lock_timeout() -> None:
 def test_multi_slot_close_replaces_only_on_real_disconnect_or_exit() -> None:
     """Multi-slot background close replaces the worker when the process actually exits or disconnects."""
     from types import SimpleNamespace
+
     from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
 
     async def _run() -> None:
@@ -969,6 +971,7 @@ def test_multi_slot_close_replaces_only_on_real_disconnect_or_exit() -> None:
 def test_worker_rpc_cancel_during_lock_wait_preserves_alive(monkeypatch) -> None:
     """Cancelling _WorkerHandle.rpc() while waiting for lock must not flip alive=False; EOFError must."""
     from types import SimpleNamespace
+
     from robots.rl.pool import manager as mgr_mod
     from robots.rl.pool.manager import _WorkerHandle
 
@@ -1009,6 +1012,7 @@ def test_worker_rpc_cancel_during_lock_wait_preserves_alive(monkeypatch) -> None
 def test_worker_close_unknown_session_id_does_not_wipe_sibling_slots() -> None:
     """Closing a failed-open/unknown session_id on a multi-slot worker must NOT wipe sibling live slots."""
     from types import SimpleNamespace
+
     from robots.rl.pool.worker import _ActiveSlot, _WorkerSessionHost
 
     closed_sids: list[str] = []
@@ -1063,6 +1067,7 @@ def test_worker_close_unknown_session_id_does_not_wipe_sibling_slots() -> None:
 def test_multi_slot_close_exhausted_timeout_marks_post_drain_recycle() -> None:
     """If all bg-close retries time out, live peers stay intact, and worker recycles once drained."""
     from types import SimpleNamespace
+
     from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
 
     async def _run() -> None:

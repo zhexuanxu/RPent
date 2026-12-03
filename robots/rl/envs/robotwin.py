@@ -61,6 +61,7 @@ def _install_curobo_single_planner_patch() -> None:
         import contextlib
         import io
         import sys
+
         from robots.robotwin.curobo_client import RemoteCuroboPlanner
 
         # Upstream robotwin.envs.robot.planner imports curobo at module top-level,

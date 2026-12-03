@@ -58,7 +58,7 @@ class SimPoolRouter:
         backends: Sequence[str],
         request_timeout_s: float = 1800.0,
         failover_cooldown_s: float = 10.0,
-        cohort_acquire_timeout_s: float = 1.5,
+        cohort_acquire_timeout_s: float = 5.0,
         cohort_retry_sleep_s: float = 2.5,
     ) -> None:
         if not backends:
@@ -151,18 +151,41 @@ class SimPoolRouter:
         }
 
     @staticmethod
-    def _affinity_key(payload: dict[str, Any] | None) -> str | None:
+    def _affinity_key(
+        payload: dict[str, Any] | None, *, default_env: str = ""
+    ) -> str | None:
         if not isinstance(payload, dict):
             return None
         task = payload.get("task")
         if not isinstance(task, dict):
             return None
+        env = str(task.get("environment") or default_env or "")
+        if env == "robouniverse":
+            case = task.get("case") or task.get("task_name") or task.get("task")
+            return f"robouniverse:{case}" if case else None
         name = task.get("task_name") or task.get("task")
         if name is None:
             return None
-        env = str(task.get("environment") or "")
         parts = [str(task.get("suite") or ""), str(name)]
-        if env == "robodojo":
+        if env == "robolab":
+            import hashlib
+            import os
+
+            shoulder = str(task.get("shoulder_camera") or "")
+            rand_shoulder = bool(task.get("randomize_shoulder_camera")) or (
+                os.environ.get("RPENT_ROBOLAB_RANDOMIZE_SHOULDER", "").strip().lower()
+                in {"1", "true", "yes"}
+            )
+            if shoulder == "random" or (not shoulder and rand_shoulder):
+                seed = int(task.get("seed", 0))
+                digest = hashlib.sha256(f"{name}:{seed}".encode()).digest()
+                shoulder = (
+                    "over_shoulder_right_camera"
+                    if (digest[0] & 1)
+                    else "over_shoulder_left_camera"
+                )
+            parts.append(f"cam={shoulder}")
+        elif env == "robodojo":
             parts.append(str(task.get("env_cfg_type") or "arx_x5"))
             parts.append(f"l={task.get('layout', 0)}")
             parts.append(f"s={task.get('seed', 0)}")
@@ -188,12 +211,13 @@ class SimPoolRouter:
         healthy = [u for u in pool if u not in self._unhealthy]
         candidates = healthy or pool
 
-        # Soft task-affinity preference for Cohort multi-slot packing (e.g. IsaacSim):
-        # route identical tasks to the same backend while it has spare capacity so
-        # GRPO groups and concurrent eval episodes pack densely into warm workers.
+        # Soft task-affinity preference for Cohort multi-slot packing (e.g. IsaacSim)
+        # and retained single-slot warm runtime reuse (e.g. RoboUniverse case reuse).
         preferred: str | None = None
-        if len(self.backends) > 1 and self._cohort_backends:
-            aff = self._affinity_key(payload)
+        if len(self.backends) > 1 and (
+            self._cohort_backends or self.environment == "robouniverse"
+        ):
+            aff = self._affinity_key(payload, default_env=self.environment)
             if aff is not None:
                 import hashlib
 

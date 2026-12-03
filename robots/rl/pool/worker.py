@@ -35,6 +35,7 @@ import struct
 import sys
 import tempfile
 import traceback
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -364,6 +365,7 @@ class _WorkerSessionHost:
         )
 
         task = dict(req["task"])
+        task["_require_reuse"] = req.get("require_reuse") is True
         self._task_context = {
             key: str(task[key])
             for key in ("task_name", "dataset_version")
@@ -400,6 +402,7 @@ class _WorkerSessionHost:
             if self.environment == "robopaint"
             else self._get_sam3(),
             "max_episode_steps": max_episode_steps,
+            **self._backend.toolkit_options(task),
         }
 
         seed_payload = json.dumps(
@@ -437,16 +440,17 @@ class _WorkerSessionHost:
                 )
             else:
                 self._toolkit = toolkit
+            primitives = toolkit._primitives
             has_gripper = bool(
-                getattr(toolkit._primitives, "tool_capabilities", {}).get(
-                    "gripper", True
-                )
+                getattr(primitives, "tool_capabilities", {}).get("gripper", True)
             )
             effective_jaw_mm = include_jaw_mm and has_gripper
             toolkit.include_jaw_mm = effective_jaw_mm
             include_orientation_cheatsheet = (
                 self._spec.action_kind != "position_only"
-            ) and has_gripper
+                and has_gripper
+                and not getattr(primitives, "native_joint_actions", False)
+            )
             sys_prompt, usr_msg = render_prompts(
                 self.environment,
                 reasoning=reasoning,
@@ -456,6 +460,8 @@ class _WorkerSessionHost:
                 max_steps_per_attempt=env.max_steps_per_attempt
                 if self.environment == "robopaint"
                 else 96,
+                native_joint_actions=primitives.native_joint_actions,
+                **primitives.episode_options(),
             )
             init_obs = toolkit.initial_observation()
             init_state_id = self._backend.extract_init_state_id(task, env)
@@ -477,7 +483,7 @@ class _WorkerSessionHost:
                 self.slots_per_worker if multi_slot else 1,
             )
         )
-        return {
+        result = {
             "environment": self.environment,
             "system_prompt": sys_prompt,
             "user_message": usr_msg,
@@ -494,6 +500,9 @@ class _WorkerSessionHost:
             "truncated": bool(toolkit.truncated),
             "progress_score": toolkit.progress(),
         }
+        if self._spec.finalize_on_exit:
+            result["finalize_on_exit"] = True
+        return result
 
     def execute(self, req: dict[str, Any]) -> dict[str, Any]:
         sid = req.get("session_id")
@@ -506,7 +515,18 @@ class _WorkerSessionHost:
             toolkit = self._toolkit
         if toolkit is None:
             raise RuntimeError("No active session in worker")
-        result = toolkit.execute_tool(req["name"], req["arguments"])
+        if req.get("finalize"):
+            if (
+                not self._spec.finalize_on_exit
+                or req["name"] != "finish"
+                or req["arguments"]
+            ):
+                raise ValueError(
+                    "Evaluator finalization requires a supported session and finish with no arguments"
+                )
+            result = toolkit.finalize_episode()
+        else:
+            result = toolkit.execute_tool(req["name"], req["arguments"])
         infrastructure_error = toolkit.infrastructure_error
         done = toolkit.completion_result() is not None
         terminal = {}
@@ -528,7 +548,21 @@ class _WorkerSessionHost:
             "sam3_service_errors": list(toolkit.sam3_service_errors),
         }
 
+    def _close_env(self) -> None:
+        env, self._env = self._env, None
+        if env is None or self._backend.owns_cached_env(self, env):
+            return
+        try:
+            close_fn = getattr(env, "close", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception as exc:
+            if self.environment == "robopaint":
+                raise
+            logger.warning("Ignoring env.close() error during worker cleanup: %r", exc)
+
     def close(self, *, session_id: str | None = None) -> dict[str, Any]:
+        """Finalize artifacts and release all session-owned resources."""
         multi_slot = self.slots_per_worker > 1 and getattr(
             self._backend, "supports_multi_slot", False
         )
@@ -562,45 +596,39 @@ class _WorkerSessionHost:
             for sid in list(self._sessions):
                 self.close(session_id=sid)
 
-        try:
-            if self._toolkit is not None:
-                self._toolkit.close()
-        finally:
-            self._toolkit = None
-            self._backend.close_episode(self)
-        if self._env is not None:
-            # Skip closing if backend caches the environment for warm reuse.
-            owns_env = getattr(self._backend, "owns_cached_env", None)
-            should_close = not (callable(owns_env) and owns_env(self, self._env))
-            try:
-                if should_close:
-                    close_fn = getattr(self._env, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-            except Exception as exc:
-                if self.environment == "robopaint":
-                    raise
-                logger.warning(
-                    "Ignoring env.close() error during worker cleanup: %r", exc
-                )
-            finally:
-                self._env = None
-        if self._daemon is not None:
-            try:
-                self._daemon.stop()
-            finally:
+        with ExitStack() as resources:
+            daemon_log, self._daemon_log_path = self._daemon_log_path, None
+            if daemon_log is not None:
+
+                def remove_daemon_log() -> None:
+                    try:
+                        Path(daemon_log).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                resources.callback(remove_daemon_log)
+            if self._daemon is not None:
+                resources.callback(self._daemon.stop)
                 self._daemon = None
-        daemon_log = self._daemon_log_path
-        if daemon_log is not None:
-            self._daemon_log_path = None
-            try:
-                Path(daemon_log).unlink(missing_ok=True)
-            except OSError:
-                pass
+            resources.callback(self._close_env)
+            resources.callback(self._backend.close_episode, self)
+            toolkit, self._toolkit = self._toolkit, None
+            if toolkit is not None:
+                toolkit.close()
         gc.collect()
         _empty_cuda_cache_if_loaded()
         _malloc_trim()
-        return {"closed": True}
+        result: dict[str, Any] = {"closed": True}
+        if case := getattr(self._backend, "retained_case", None):
+            result["retained_case"] = case
+        return result
+
+    def evict_idle(self) -> dict[str, Any]:
+        """Release cached simulator memory for an idle worker."""
+        if self._sessions or self._toolkit is not None or self._env is not None:
+            raise RuntimeError("Only an idle worker can evict its runtime")
+        self._backend.evict_idle()
+        return {"evicted": True}
 
     def shutdown(self) -> None:
         """Close the session and release process-owned simulators."""
@@ -669,6 +697,8 @@ def _run_worker(args: argparse.Namespace) -> None:
                     result = host.execute(cmd)
                 elif op == "close":
                     result = host.close(session_id=cmd.get("session_id"))
+                elif op == "evict_idle":
+                    result = host.evict_idle()
                 else:
                     raise ValueError(f"Unknown worker op: {op}")
                 reply = {"ok": True, "result": result}

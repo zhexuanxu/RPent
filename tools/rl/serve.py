@@ -237,6 +237,7 @@ def _build_reward_cmd(
         )
     env = {
         **common_env,
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         **{str(key): str(value) for key, value in (cfg.get("env") or {}).items()},
         "CUDA_VISIBLE_DEVICES": gpu,
     }
@@ -263,6 +264,56 @@ def _build_reward_cmd(
         cmd.append("--local-files-only")
     health_host = "127.0.0.1" if host == "0.0.0.0" else host
     return cmd, env, f"http://{health_host}:{port}"
+
+
+def _build_reward_pool_cmds(
+    cfg: dict[str, Any], default_host: str, common_env: dict[str, str]
+) -> tuple[list[tuple[str, list[str], dict[str, str], str]], list[str], dict[str, str], str]:
+    """Build multi-GPU shared reward server backends + load-balancing pool commands."""
+    gpus = [str(g) for g in (cfg.get("gpus") or [])]
+    if not gpus:
+        raise ValueError("RoboPaint reward pool requires non-empty gpus list")
+    pool_host = str(cfg.get("host", default_host))
+    pool_port = int(cfg.get("pool_port", cfg.get("port", 28569)))
+    backend_host = str(cfg.get("backend_host", "127.0.0.1"))
+    backend_base_port = int(cfg.get("backend_base_port", 28570))
+    py = str(cfg.get("python", sys.executable))
+    backend_specs: list[tuple[str, list[str], dict[str, str], str]] = []
+    backend_urls: list[str] = []
+    for idx, gpu in enumerate(gpus):
+        bport = backend_base_port + idx
+        bcfg = {
+            **cfg,
+            "host": backend_host,
+            "port": bport,
+            "gpu": gpu,
+            "max_pending": int(cfg.get("backend_max_pending", cfg.get("max_pending", 128))),
+        }
+        bcmd, benv, burl = _build_reward_cmd(bcfg, backend_host, common_env)
+        backend_specs.append((f"robopaint_reward_{idx}_gpu{gpu}", bcmd, benv, burl))
+        backend_urls.append(burl)
+
+    extra_backends = [str(u) for u in (cfg.get("extra_backends") or [])]
+    pool_cmd = [
+        py,
+        "-m",
+        "robots.rl.reward.pool",
+        "--host",
+        pool_host,
+        "--port",
+        str(pool_port),
+        "--max-pending",
+        str(int(cfg.get("max_pending", 512))),
+        "--failover-cooldown-s",
+        str(float(cfg.get("failover_cooldown_s", 5.0))),
+        "--backend-timeout-s",
+        str(float(cfg.get("backend_timeout_s", 60.0))),
+        "--backends",
+        *backend_urls,
+        *extra_backends,
+    ]
+    health_host = "127.0.0.1" if pool_host == "0.0.0.0" else pool_host
+    return backend_specs, pool_cmd, dict(common_env), f"http://{health_host}:{pool_port}"
 
 
 def main() -> None:
@@ -463,30 +514,61 @@ def main() -> None:
                 curobo_endpoints_spec,
             )
 
-        # 1c. Start RoboPaint reward service (optional)
+        # 1c. Start RoboPaint reward service or shared-GPU multi-replica reward pool (optional)
         reward_url = None
         reward_cfg = cfg.get("robopaint_reward")
         if reward_cfg and (
             only_sims is None or {"robopaint", "robopaint_reward"} & only_sims
         ):
-            reward_cmd, reward_env, reward_url = _build_reward_cmd(
-                reward_cfg, host, common_env
-            )
-            service_name = "robopaint_reward"
-            proc = _spawn(service_name, reward_cmd, log_dir, reward_env)
-            procs.append((service_name, proc))
-            restartable_specs[service_name] = (
-                reward_cmd,
-                reward_env,
-                reward_url,
-                "http",
-            )
-            status = _wait_http_health(
-                reward_url,
-                proc,
-                timeout_s=float(reward_cfg.get("startup_timeout_s", 600.0)),
-            )
-            logger.info("RoboPaint reward service ready at %s: %s", reward_url, status)
+            startup_timeout = float(reward_cfg.get("startup_timeout_s", 600.0))
+            if reward_cfg.get("gpus"):
+                backend_specs, pool_cmd, pool_env, reward_url = _build_reward_pool_cmds(
+                    reward_cfg, host, common_env
+                )
+                backend_procs: list[tuple[str, str, subprocess.Popen]] = []
+                for svc_name, bcmd, benv, burl in backend_specs:
+                    bproc = _spawn(svc_name, bcmd, log_dir, benv)
+                    procs.append((svc_name, bproc))
+                    restartable_specs[svc_name] = (bcmd, benv, burl, "http")
+                    backend_procs.append((svc_name, burl, bproc))
+                for svc_name, burl, bproc in backend_procs:
+                    status = _wait_http_health(burl, bproc, timeout_s=startup_timeout)
+                    logger.info(
+                        "RoboPaint reward backend %s ready at %s: %s",
+                        svc_name,
+                        burl,
+                        status,
+                    )
+                pool_name = "robopaint_reward_pool"
+                pool_proc = _spawn(pool_name, pool_cmd, log_dir, pool_env)
+                procs.append((pool_name, pool_proc))
+                restartable_specs[pool_name] = (pool_cmd, pool_env, reward_url, "http")
+                status = _wait_http_health(reward_url, pool_proc, timeout_s=60.0)
+                logger.info(
+                    "RoboPaint reward pool ready at %s (%d backends): %s",
+                    reward_url,
+                    len(backend_procs),
+                    status,
+                )
+            else:
+                reward_cmd, reward_env, reward_url = _build_reward_cmd(
+                    reward_cfg, host, common_env
+                )
+                service_name = "robopaint_reward"
+                proc = _spawn(service_name, reward_cmd, log_dir, reward_env)
+                procs.append((service_name, proc))
+                restartable_specs[service_name] = (
+                    reward_cmd,
+                    reward_env,
+                    reward_url,
+                    "http",
+                )
+                status = _wait_http_health(
+                    reward_url,
+                    proc,
+                    timeout_s=startup_timeout,
+                )
+                logger.info("RoboPaint reward service ready at %s: %s", reward_url, status)
 
         # 2. Start warm simulator pools (optional on router-only nodes)
         sim_procs: list[tuple[str, str, subprocess.Popen]] = []

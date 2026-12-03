@@ -192,7 +192,17 @@ class RecordedPerception:
     cameras: tuple[str, ...]
     display_size: int | None = None
     defer_unrecorded_capture = False
+    native_joint_actions = False
+    rgb_only_segmentation = False
     coordinates: geometry.Coordinates
+
+    def coordinate_description(self) -> dict[str, Any]:
+        """Describe the coordinate frame exposed in model feedback."""
+        return self.coordinates.description()
+
+    def episode_options(self) -> dict[str, Any]:
+        """Return control options to include in prompts and rollout metadata."""
+        return {}
 
     def _init_perception(
         self,
@@ -663,7 +673,9 @@ class RecordedPerception:
             if not _inside(point, displayed):
                 return _error("point outside the image", **metadata)
             point = map_pixel(point, displayed, native_shape)
-        if self.has_depth and cap.depth_shape != native_shape:
+        depth_shape = cap.depth_shape
+        rgb_only_seg = self.rgb_only_segmentation and depth_shape == (0, 0)
+        if self.has_depth and not rgb_only_seg and depth_shape != native_shape:
             raise ValueError("recorded image and depth dimensions differ")
         try:
             segmentation = self._sam3.segment(
@@ -714,22 +726,25 @@ class RecordedPerception:
             None if native_box is None else map_box(native_box, native_shape, displayed)
         )
         if not self.has_depth:
-            return ToolResult(data={**data, "geometry_unavailable": "RGB-only camera"})
-        s2r = getattr(self, "_sim2real_cfg", None)
-        query_mask = (
-            erode_mask(mask, s2r.mask_erode_px)
-            if s2r is not None and s2r.mask_erode_px > 0
-            else mask
-        )
-        points, center = self._surface_sample(cap.sample_mask(query_mask))
-        surface = geometry.surface_geometry(points, center=center)
-        if surface is None:
-            data.update(
-                dict.fromkeys(("world_xyz", "top_z_m", "size_xyz_m", "axis_yaw")),
-                geometry_unavailable="insufficient depth points",
-            )
+            data["geometry_unavailable"] = "RGB-only camera"
+        elif rgb_only_seg:
+            data["geometry_unavailable"] = "RGB-only observation"
         else:
-            data.update(surface)
+            s2r = getattr(self, "_sim2real_cfg", None)
+            query_mask = (
+                erode_mask(mask, s2r.mask_erode_px)
+                if s2r is not None and s2r.mask_erode_px > 0
+                else mask
+            )
+            points, center = self._surface_sample(cap.sample_mask(query_mask))
+            surface = geometry.surface_geometry(points, center=center)
+            if surface is None:
+                data.update(
+                    dict.fromkeys(("world_xyz", "top_z_m", "size_xyz_m", "axis_yaw")),
+                    geometry_unavailable="insufficient depth points",
+                )
+            else:
+                data.update(surface)
         if self.record_artifacts:
             self._save_artifact(
                 f"{mask_id}.png", _overlay(cap.annotated_rgb, mask), index

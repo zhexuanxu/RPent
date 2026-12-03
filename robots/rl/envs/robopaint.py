@@ -959,6 +959,21 @@ class RoboPaintRLPrimitives(RecordedPerception):
     def capture(self, camera: str) -> tuple[np.ndarray, None, dict[str, Any]]:
         return self.env.views[self.cameras.index(camera)], None, {}
 
+    def configure_sim2real(
+        self,
+        config: Any = None,
+        *,
+        episode_seed: Any = None,
+    ) -> None:
+        """Disable RGB-D/camera Sim2Real perturbations for RoboPaint.
+
+        RoboPaint is a 2D reference-reproduction task scored against exact
+        color/LAB pigment targets with no depth channel; applying camera color
+        jitter or depth perturbation would corrupt pigment perception.
+        """
+        del config, episode_seed
+        self.sim2real = None
+
     def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
         return display_shape(native_shape, self.display_size)
 

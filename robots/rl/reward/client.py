@@ -102,7 +102,7 @@ async def _score_with_retries(
 ) -> dict[str, Any]:
     form = {} if stage is None else {"stage": str(stage)}
     async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
-        for retry_delay in (0.15, 0.3, None):
+        for retry_delay in (0.15, 0.35, 0.75, 1.5, 3.0, 5.0, None):
             try:
                 response = await client.post(
                     f"{endpoint.rstrip('/')}/score", data=form, files=files

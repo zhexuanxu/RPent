@@ -56,6 +56,8 @@ def test_unified_registry_resolutions_and_prompts_have_no_finish_or_typos():
     assert get_env_spec("robotwin").default_image_size == 512
     assert get_env_spec("robodojo").default_image_size == 512
     assert get_env_spec("robolab").default_image_size == 640
+    assert get_env_spec("robouniverse").default_image_size == 512
+    assert get_env_spec("robopaint").default_image_size == 512
     assert get_env_spec("real_franka").default_image_size == 512
     assert get_env_spec("real_dual_franka").default_image_size == 512
 
@@ -65,13 +67,20 @@ def test_unified_registry_resolutions_and_prompts_have_no_finish_or_typos():
         assert "image size" not in sys_prompt.lower()
         tools = episode_tools(None, env_name, max_actions=3)
         tool_names = [t.name for t in tools]
+        assert "execute_actions" in tool_names
         if spec.action_kind == "painting":
             assert "back_project(mask_id=" not in sys_prompt
             assert "back_project" not in tool_names
+            assert "finish" not in tool_names
+            assert "submit_painting" in tool_names
+        elif env_name == "robouniverse":
+            assert "back_project" not in sys_prompt
+            assert "back_project" not in tool_names
+            assert "finish" in tool_names
         else:
             assert "back_project(mask_id=" in sys_prompt
-        assert "finish" not in tool_names
-        assert "execute_actions" in tool_names
+            assert "back_project" in tool_names
+            assert "finish" not in tool_names
 
     ms_prompt, _ = render_prompts("maniskill")
     assert "state.goal" not in ms_prompt

@@ -37,6 +37,7 @@ from robots.rl.units import (
     argument_hint,
     default_image_size,
     publish_tool_schema,
+    strict_tool,
     validate_relations,
 )
 from rpent.dashboard.events import DashboardEventSink, NullDashboardEventSink
@@ -173,6 +174,10 @@ def _compact_action_result(
         "error",
         "state_stale",
         "env_steps",
+        "env_steps_consumed",
+        "largest_residual",
+        "ik_position_error_m",
+        "ik_rotation_error_rad",
         "position_error_m",
         "rotation_error_rad",
         "opening_error",
@@ -188,6 +193,8 @@ def _compact_action_result(
             item[key] = val
     if "grasp_status" in full:
         item["grasp_status"] = full["grasp_status"]
+        item["opening"] = full["opening"]
+    elif action == "set_gripper" and full.get("opening") is not None:
         item["opening"] = full["opening"]
     return item
 
@@ -227,7 +234,14 @@ class ActionBatch:
         for index, item in enumerate(actions):
             tk.raise_if_cancelled()
             if tk._primitives.ended:
-                reason = "terminated" if tk.solved() else "truncated"
+                if tk.finalize_on_exit:
+                    reason = (
+                        "infrastructure_error"
+                        if tk.infrastructure_error is not None
+                        else ("truncated" if tk.truncated else "terminated")
+                    )
+                else:
+                    reason = "terminated" if tk.solved() else "truncated"
                 break
             command = item.model_dump(exclude_none=True)
             name = command.pop("action")
@@ -275,6 +289,8 @@ class ActionBatch:
             except Exception as exc:
                 logger.exception("Native action %s failed", name)
                 tk.action_error = {"action": name, "message": str(exc)}
+                if tk.finalize_on_exit:
+                    tk._primitives.infrastructure_error = tk.action_error
                 tk._primitives._save_artifact(
                     "infrastructure_error.json", tk.action_error, None
                 )
@@ -471,10 +487,11 @@ _REASONING_GUIDANCE = (
 
 
 def system_prompt(variables: Mapping[str, object] | None = None) -> str:
-    """Render the SFT robot system prompt in centimetres."""
+    """Render the SFT robot system prompt in its published action units."""
     variables = variables or {}
     environment = str(variables.get("environment", "libero"))
     prompts = Path(__file__).parent / "prompts"
+    spec = get_env_spec(environment)
     if environment == "robopaint":
         instructions = (
             (prompts / "robopaint_general.md").read_text(encoding="utf-8").strip()
@@ -484,15 +501,17 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
                 steps=variables.get("max_steps_per_attempt", 96),
                 batch=variables.get("max_actions_per_call", PAINT_MAX_WAYPOINTS),
                 reasoning=(
-                    "Reason briefly about your next move from the observed scene."
+                    _REASONING_GUIDANCE
                     if variables.get("reasoning", True)
                     else "Call the next tool directly without reasoning or explanatory text."
                 ),
             )
         )
+    if spec.custom_system_prompt:
+        return spec.load_primitives_cls().render_system_prompt(variables)
     include_cheatsheet = variables.get("include_orientation_cheatsheet")
     if include_cheatsheet is None:
-        include_cheatsheet = get_env_spec(environment).action_kind != "position_only"
+        include_cheatsheet = spec.action_kind != "position_only"
     names: list[str] = ["general.md"]
     if include_cheatsheet:
         names.append("orientation_cheatsheet.md")
@@ -530,6 +549,7 @@ def render_prompts(
     max_steps_per_attempt: int = 96,
     include_jaw_mm: bool = False,
     include_orientation_cheatsheet: bool | None = None,
+    **episode_options: object,
 ) -> tuple[str, str]:
     """Return ``(system_prompt, user_message)`` for an RL episode."""
     variables: dict[str, object] = {
@@ -539,6 +559,7 @@ def render_prompts(
         "max_steps_per_attempt": max_steps_per_attempt,
         "include_jaw_mm": include_jaw_mm,
         "include_orientation_cheatsheet": include_orientation_cheatsheet,
+        **episode_options,
     }
     return system_prompt(variables), user_prompt(variables)
 
@@ -580,7 +601,8 @@ def episode_tools(
         return [
             publish_tool_schema(decl, cameras=spec.cameras) for decl in declarations
         ]
-    profile = getattr(primitive_owner(environment), "tool_profile", None)
+    primitives_cls = primitive_owner(environment)
+    profile = getattr(primitives_cls, "tool_profile", None)
     if profile is not None:
         batch, camera_groups = profile(toolkit, perception)
     else:
@@ -594,12 +616,28 @@ def episode_tools(
         _input_schema=schema,
         description=batch.description.replace("1..K", f"1..{max_actions}"),
     )
+    segment = owner.segment
+    if primitives_cls.rgb_only_segmentation:
+        segment = replace(
+            segment,
+            description=(
+                "Segment one object in a recorded RGB view. Provide one object description "
+                "or one [row, col] point with its observation step. Returns a mask_id and "
+                "box [row_min, col_min, row_max, col_max] in image pixels."
+            ),
+        )
     perception_tools = zip(
-        (owner.view_env, owner.segment, owner.back_project), camera_groups, strict=True
+        (owner.view_env, segment, owner.back_project), camera_groups, strict=True
     )
     declarations = [(decl, cameras) for decl, cameras in perception_tools if cameras]
+    action_owner = primitives_cls if perception is None else perception
+    if spec.finalize_on_exit:
+        declarations.append((action_owner.finish, ()))
+    publisher = (
+        strict_tool if action_owner.native_joint_actions else publish_tool_schema
+    )
     return [
-        publish_tool_schema(decl, cameras=cameras)
+        publisher(decl, cameras=cameras)
         for decl, cameras in (*declarations, (batch, camera_groups[0]))
     ]
 
@@ -651,6 +689,8 @@ class RLToolkit(Toolkit):
         )
         if native_image_size:
             resolved_image_size = None
+        if resolved_image_size is not None and resolved_image_size < 1:
+            raise ValueError("image_size must be positive")
         self.image_size = resolved_image_size
         self.include_jaw_mm = bool(include_jaw_mm)
         self._last_sent_frame_version: int | None = None
@@ -710,15 +750,25 @@ class RLToolkit(Toolkit):
                 self._primitives._refresh_coordinates()  # type: ignore[attr-defined]
         return getattr(getattr(self._primitives, "coordinates", None), "version", 0)
 
+    @property
+    def finalize_on_exit(self) -> bool:
+        """Return whether the evaluator must collect a terminal verdict."""
+        return self._env_spec.finalize_on_exit
+
     def _model_feedback(self, result: ToolResult) -> ToolResult:
-        result.data = CENTIMETERS.payload(result.data)
-        result.data.pop("position_unit", None)
+        native_joints = self._primitives.native_joint_actions
+        if not native_joints:
+            result.data = CENTIMETERS.payload(result.data)
+            result.data.pop("position_unit", None)
         current_version = self.frame_version()
         if self._last_sent_frame_version != current_version:
-            result.data["coordinates"] = CENTIMETERS.payload(
-                self._primitives.coordinates.description()
-            )
-            result.data["position_unit"] = "cm"
+            if native_joints:
+                result.data["coordinates"] = self._primitives.coordinate_description()
+            else:
+                result.data["coordinates"] = CENTIMETERS.payload(
+                    self._primitives.coordinate_description()
+                )
+                result.data["position_unit"] = "cm"
             self._last_sent_frame_version = current_version
         if self.environment == "robopaint":
             from robots.rl.envs.robopaint import clean_painting_cm_payload
@@ -896,6 +946,12 @@ class RLToolkit(Toolkit):
             self._recorded_env_steps = self._primitives.env_steps
         return ToolResult(data=data)
 
+    def finalize_episode(self) -> ToolResult:
+        """Collect the terminal verdict for an explicit-finalization environment."""
+        if not self.finalize_on_exit:
+            raise ValueError("This environment does not expose evaluator finalization")
+        return self._primitives.finish_now()
+
     def solved(self) -> bool:
         return self._primitives.native_success()
 
@@ -936,11 +992,17 @@ class RLToolkit(Toolkit):
                 self._state.save(
                     "episode.mp4", self._primitives.frames, step=None, fps=20
                 )
+            contract: dict[str, Any] = {
+                "position_unit": "cm",
+                "coordinate_contract": "episode_coordinates_v2",
+            }
+            if self._primitives.native_joint_actions:
+                contract = {"coordinate_contract": "joint_position_target"}
+            contract.update(self._primitives.episode_options())
             self._state.save(
                 "rollout.json",
                 {
-                    "position_unit": "cm",
-                    "coordinate_contract": "episode_coordinates_v2",
+                    **contract,
                     "episode_contract_version": EPISODE_CONTRACT_VERSION,
                     "reasoning": self.reasoning,
                     "image_size": self.image_size,

@@ -149,6 +149,16 @@ def _normalize_tool_calls_for_turn(
     return wire_calls, parsed_calls
 
 
+async def _collect_native_verdict(
+    sim_client: SimPoolClient, sim_url: str, sid: str
+) -> tuple[str, int, bool]:
+    """Read the native verdict, grading the current state if it is still active."""
+    try:
+        return await sim_client.finalize_episode(sim_url, sid)
+    except SimPoolClientError as exc:
+        raise InfraEpisodeError(str(exc), kind=exc.kind) from exc
+
+
 async def run_episode(
     *,
     model_url: str,
@@ -276,6 +286,11 @@ async def run_episode(
         turns = 0
         recovery_turns: dict[str, int] = {}
         terminal_fields: dict[str, Any] = {}
+        finalize_on_exit = opened.get("finalize_on_exit") is True
+        confirm_finish = finalize_on_exit and task.get("confirm_finish") is True
+        no_tool_corrections = 0
+        native_verdict: str | None = None
+        native_steps: int | None = None
         usage_totals = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -413,10 +428,17 @@ async def run_episode(
                 recovery = None
                 if finish == "length":
                     recovery = "response_truncated"
-                elif finish == "stop" and not parsed_calls:
+                elif not parsed_calls and (
+                    finish == "stop"
+                    or (
+                        confirm_finish
+                        and finish in {None, "tool_calls", "function_call"}
+                    )
+                ):
                     recovery = "planner_completed"
+                recover_for_finish = confirm_finish and recovery == "planner_completed"
                 if (
-                    recover_incomplete_decisions
+                    (recover_incomplete_decisions or recover_for_finish)
                     and recovery is not None
                     and recovery not in recovery_turns
                     and turns < max_turns
@@ -429,12 +451,21 @@ async def run_episode(
                             "Use the latest observation and choose one short tool call."
                         )
                     else:
-                        conv.append_assistant(content=clean_content)
-                        feedback = (
-                            "The native task is still unfinished. Check the last observed result "
-                            "and choose one feasible next tool action. If recovery is infeasible, "
-                            "you may end the episode."
+                        conv.append_assistant(
+                            content=clean_content,
+                            reasoning_content=clean_reasoning
+                            if recover_for_finish
+                            else None,
                         )
+                        if recover_for_finish:
+                            no_tool_corrections += 1
+                            feedback = "Call one of the available tools for your next decision."
+                        else:
+                            feedback = (
+                                "The native task is still unfinished. Check the last observed result "
+                                "and choose one feasible next tool action. If recovery is infeasible, "
+                                "you may end the episode."
+                            )
                     conv.append_retry_feedback(feedback)
                     last_turn_tokens = None
                     continue
@@ -495,6 +526,13 @@ async def run_episode(
                 if "progress_score" in executed:
                     progress_score = executed.get("progress_score")
                 terminal_fields = _terminal_envelope(executed)
+                if finalize_on_exit and done:
+                    reason = (
+                        "model_finish"
+                        if parsed_calls[0]["name"] == "finish"
+                        else "environment_step_limit"
+                    )
+                    break
             else:
                 if not done and turns >= max_turns:
                     reason = "request_limit"
@@ -504,6 +542,11 @@ async def run_episode(
                     reason = "environment_step_limit"
                 elif done:
                     reason = "terminated"
+            if finalize_on_exit:
+                native_verdict, native_steps, truncated = await _collect_native_verdict(
+                    sim_client, sim_url, sid
+                )
+                success = native_verdict == "success"
         finally:
             try:
                 await sim_client.close_session(sim_url, sid)
@@ -519,6 +562,11 @@ async def run_episode(
             kind="env_setup",
         )
 
+    # SFT uses the termination reason to filter incomplete planner responses.
+    termination_reason = reason
+    if success and not (finalize_on_exit and error_kind is not None):
+        termination_reason = "success"
+
     chains = conv.export_chains()
     outcome = {
         "episode_key": episode_key,
@@ -532,13 +580,20 @@ async def run_episode(
         "progress_score": progress_score,
         "turns": turns,
         "num_chains": len(chains),
-        "termination_reason": "success" if success else reason,
+        "termination_reason": termination_reason,
         "error_kind": error_kind,
         "error": error_msg,
         "compaction_count": len(conv.compaction_events),
         "num_images": len(conv.all_images_by_id()),
         "elapsed_s": round(time.perf_counter() - started, 2),
     }
+    if native_verdict is not None:
+        outcome.update(
+            native_verdict=native_verdict,
+            env_steps=native_steps,
+            no_tool_corrections=no_tool_corrections,
+            planner_stop_reason=reason,
+        )
     # A simulator-reported terminal envelope decides its own reason and score.
     outcome.update(terminal_fields)
 
