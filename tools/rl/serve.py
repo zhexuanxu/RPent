@@ -30,6 +30,7 @@ from typing import Any
 import httpx
 import yaml
 
+from robots.rl.pool.isaac_pear import presize_fd_table
 from robots.rl.server import _raise_nofile_limit
 from rpent.utils.logging import get_logger
 from rpent.utils.rpc import make_rpc_client, wait_for_ready
@@ -318,6 +319,7 @@ def _build_reward_pool_cmds(
 
 def main() -> None:
     _raise_nofile_limit()
+    presize_fd_table()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument(

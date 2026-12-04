@@ -34,8 +34,11 @@ __all__ = ["RoboTwinAgentEnv"]
 def _apply_task_camera_optimizations(task: Any, *, render_quality: str) -> None:
     """Apply RoboTwin camera safeguards without altering ``load_camera()`` RNG.
 
-    1. Keep only head + left_wrist + right_wrist in ``cameras.update_picture()``
-       (skipping observer / world1 / world2 / front cameras at render time).
+    1. Retain only ``head_camera`` in ``cameras.static_camera_list`` after
+       ``load_camera()`` has finished consuming its RNG so ``update_picture()``,
+       ``get_rgba()``, ``get_config()``, and ``get_obs()`` never touch un-rendered
+       auxiliary cameras (e.g. ``front_camera``, which otherwise raises SAPIEN
+       ``IndexError: _Map_base::at`` when ``check_success()`` triggers ``get_obs()``).
     2. In ``fast`` (SAPIEN ``default`` rasterization) mode, lower wrist camera
        ``near`` from 0.10 m to 0.01 m so gripper fingers and close objects are
        never near-plane clipped.
@@ -49,21 +52,22 @@ def _apply_task_camera_optimizations(task: Any, *, render_quality: str) -> None:
             if cam is not None and hasattr(cam, "near"):
                 cam.near = 0.01
 
-    if not getattr(cameras, "_rpent_3cam_update", False):
-
-        def _update_active_cameras_only() -> None:
-            if getattr(cameras, "collect_wrist_camera", False):
-                cameras.left_camera.take_picture()
-                cameras.right_camera.take_picture()
-            for cam, name in zip(
-                cameras.static_camera_list, cameras.static_camera_name
-            ):
-                if name == "head_camera":
-                    cam.take_picture()
-                    break
-
-        cameras.update_picture = _update_active_cameras_only
-        cameras._rpent_3cam_update = True
+    static_cams = getattr(cameras, "static_camera_list", None)
+    static_names = getattr(cameras, "static_camera_name", None)
+    static_cfgs = getattr(cameras, "static_camera_config", None)
+    if isinstance(static_cams, list) and isinstance(static_names, list):
+        kept = [
+            (idx, cam, name)
+            for idx, (cam, name) in enumerate(zip(static_cams, static_names))
+            if name == "head_camera"
+        ]
+        cameras.static_camera_list = [cam for _, cam, _ in kept]
+        cameras.static_camera_name = [name for _, _, name in kept]
+        if isinstance(static_cfgs, list):
+            cameras.static_camera_config = [
+                static_cfgs[idx] for idx, _, _ in kept if idx < len(static_cfgs)
+            ]
+        cameras.head_camera_id = 0 if kept else None
 
 
 def _camera_depth(camera: Any) -> np.ndarray:
@@ -102,18 +106,18 @@ def _validate_actions(actions: Any, *, action_type: RoboTwinActionType) -> np.nd
 
 @contextmanager
 def _deferred_task_render(task: Any, *, enabled: bool):
-    """Skip per-physics-step Vulkan scene updates when video/display is inactive."""
+    """Skip per-physics-step Vulkan scene updates and unused mid-step get_obs() calls."""
     if (
         not enabled
         or getattr(task, "eval_video_path", None) is not None
         or getattr(task, "render_freq", 0)
-        or getattr(task, "crazy_random_light", False)
     ):
         yield
         return
     orig_update = task._update_render
     orig_get_obs = task.get_obs
-    task._update_render = lambda: None
+    if not getattr(task, "crazy_random_light", False):
+        task._update_render = lambda: None
     task.get_obs = lambda: None
     try:
         yield

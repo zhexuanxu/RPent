@@ -327,11 +327,78 @@ class RoboDojoRLPrimitives(RecordedPerception):
         ).magnitude()
         substeps = 10 if translation <= 0.03 and rotation_change <= 0.1 else 25
         native_rotation = self.coordinates.world_orientation(rotation)
-        native_xyz = self.coordinates.world_position(target)
+        world_tcp_xyz = self.coordinates.world_position(target)
         cal = self.calibration["tools"][arm]
         native_rotation = native_rotation @ np.asarray(cal["rotation_to_native"]).T
-        native_xyz -= native_rotation @ np.asarray(cal["offset_in_native_m"])
+        native_xyz = world_tcp_xyz - native_rotation @ np.asarray(cal["offset_in_native_m"])
         target_quat = quaternion_wxyz(Rotation.from_matrix(native_rotation)).tolist()
+
+        if callable(getattr(self.env, "move_arm_cartesian", None)):
+            self._check_cancelled()
+            receipt = self._native_call(
+                self.env.move_arm_cartesian,
+                arm,
+                goal_tcp_world_xyz=world_tcp_xyz.tolist(),
+                goal_native_quat=target_quat,
+                tool_offset_in_native_m=list(cal["offset_in_native_m"]),
+                expected_step=self.env_steps,
+            )
+            self._ingest_status(receipt.get("episode_status"))
+            stop_reason = (
+                "rejected"
+                if receipt.get("rejection")
+                else "native_success"
+                if receipt.get("terminated")
+                else "episode_end"
+                if receipt.get("truncated")
+                else "completed"
+            )
+            result = ToolResult(
+                data={
+                    "success": not receipt.get("rejection"),
+                    "completed": stop_reason == "completed",
+                    "executed_steps": int(receipt.get("executed_actions", 0)),
+                    "episode_status": receipt.get("episode_status"),
+                    "stop_reason": stop_reason,
+                    **(
+                        {"error": receipt["rejection"]}
+                        if receipt.get("rejection")
+                        else {}
+                    ),
+                }
+            )
+            if not self._check_execution(result):
+                result.data.setdefault("arm", arm)
+                return result
+            post_motion = receipt.get("motion_state") or self._native_call(
+                self.env.get_motion_state
+            )
+            measured_xyz, measured_rotation = self._pose(arm, post_motion)
+            distance = float(np.linalg.norm(measured_xyz - target))
+            angle = float(
+                Rotation.from_matrix(rotation @ measured_rotation.T).magnitude()
+            )
+            reached = (
+                receipt.get("outcome") == "reached"
+                or (distance <= self._POSITION_TOL_M and angle <= self._ROTATION_TOL_RAD)
+            )
+            status = (
+                "error"
+                if result.data.get("error")
+                else "reached"
+                if reached
+                else "partial"
+            )
+            result.data.update(
+                arm=arm,
+                position_error_m=round(distance, 4),
+                rotation_error_rad=round(angle, 3),
+                settling_steps=0,
+                env_steps=max(0, self.env_steps - start_steps),
+                status=status,
+                **({"reason": "not_at_target"} if status == "partial" else {}),
+            )
+            return result
 
         last_qpos: list[float] | None = None
         if callable(getattr(self.env, "step_joint_trajectory", None)):
@@ -459,7 +526,40 @@ class RoboDojoRLPrimitives(RecordedPerception):
     ) -> ToolResult:
         """Set the selected gripper opening, 0 closed to 1 open, retaining both arm targets."""
         start_steps = self.env_steps
-        if callable(getattr(self.env, "step_joint_trajectory", None)):
+        if callable(getattr(self.env, "move_gripper", None)):
+            self._check_cancelled()
+            receipt = self._native_call(
+                self.env.move_gripper,
+                arm,
+                float(opening),
+                expected_step=self.env_steps,
+            )
+            self._ingest_status(receipt.get("episode_status"))
+            stop_reason = (
+                "rejected"
+                if receipt.get("rejection")
+                else "native_success"
+                if receipt.get("terminated")
+                else "episode_end"
+                if receipt.get("truncated")
+                else "completed"
+            )
+            result = ToolResult(
+                data={
+                    "success": not receipt.get("rejection"),
+                    "completed": stop_reason == "completed",
+                    "executed_steps": int(receipt.get("executed_actions", 0)),
+                    "episode_status": receipt.get("episode_status"),
+                    "stop_reason": stop_reason,
+                    "motion_state": receipt.get("motion_state"),
+                    **(
+                        {"error": receipt["rejection"]}
+                        if receipt.get("rejection")
+                        else {}
+                    ),
+                }
+            )
+        elif callable(getattr(self.env, "step_joint_trajectory", None)):
             measured_start = float(
                 self._native_call(self.env.get_motion_state)[f"{arm}_gripper"]
             )

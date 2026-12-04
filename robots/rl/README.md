@@ -10,7 +10,7 @@ RLinf AgentLoop / Standalone Rollout
    ▼
 robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    ├── robots/rl/protocol/       (shared zero-heavy-dep wire, validation, conversation, SimPoolClient)
-   ├── robots/rl/pool/           (NVML VRAM admission, warm UDS workers, SimPoolManager, SimPoolRouter, FastAPI app)
+   ├── robots/rl/pool/           (NVML VRAM admission, PEAR FDTable/Kit/MPS/portable-cache hardening, warm UDS workers, SimPoolManager, SimPoolRouter, FastAPI app)
    ├── robots/rl/sft/            (EndpointPool, schedule/atomic save, rollout, CleanChain SFT export, Qwen3.5 verify)
    ├── robots/rl/toolkit.py      (RLToolkit, ordered action-batch execution, observe=, jaw_mm)
    ├── robots/rl/perception.py   (RecordedPerception, SAM3 segmentation, RGB-D back-projection)
@@ -39,13 +39,13 @@ robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    - `tools/rl/sim_services_48gpu.example.yaml` — multi-node `SimPoolRouter` + sleepable collocated pools layout.
 2. **Full-concurrency warm worker pools with crash detection & retry**:
    Each `SimPoolManager` pre-warms `workers` processes pinned round-robin across configured GPUs, matches handshakes by explicit `--worker-id`, exposes `workers_target` / `workers_total` / `workers_idle` / `active_sessions` on `GET /health`, polls `proc.poll()` every `0.5s` during startup to catch transient simulator crashes immediately (retrying up to `3×`), and guards `_replace_worker()` with an idempotent `replaced` flag so concurrent cohort aborts never leak or double-respawn workers.
-3. **Tier 1 Lossless + Tier 2 `render_quality` (`high` | `fast`) + IsaacSim Cohort (`slots_per_worker`)**:
+3. **Tier 1 Lossless + Tier 2 `render_quality` (`high` | `fast`) + PEAR Single-Slot IsaacSim Hardening**:
    - **Shared Infra**: Lightweight `python -m robots.rl.pool.worker` entry (no FastAPI/uvicorn inside sim workers), `MALLOC_ARENA_MAX=2` + `malloc_trim(0)`, sparse 2D `depth_m` + `back_project_pixels()` (zero `(H,W,3)` world maps), task-affinity warm worker matching, and SAM3 `torch.inference_mode()` + `--no-inst-interactivity`.
    - **LIBERO**: Direct in-process `ControlEnv` + `mujoco.Renderer` (`vopt.geomgroup=[0,1,1,0,0,0]`, `vopt.sitegroup=0`), stdlib `zipfile`+`pickle` `.pruned_init` loader (zero `torch` import, zero `SubprocVectorEnv`), same-task warm reuse, and `fast` mode `512²` + node-local `≤512px` XML texture cache.
    - **MetaWorld**: `@lru_cache` `MT1` templates, same-task warm reuse, `sitegroup=0`, `fast` mode `512²` (`offsamples=0, shadowsize=512, ref=0`).
    - **ManiSkill**: `sapien_cpu`, single-camera on-demand capture, static-asset warm reuse (`reconfigure=False`), `fast` mode `512` + `default` shader + `r8g8b8a8unorm` Color (`shadow=False`, `human_render 16²`).
    - **RoboTwin**: CuRobo default planner skipping unused `motion_gen_batch` before construction, same-task warm reuse, `defer_unrecorded_capture=True`, 3-camera-only `take_picture()`, `fast` mode SAPIEN `"default"` rasterization with `left_camera.near = right_camera.near = 0.01`, preserved `load_camera()` RNG sequence, and default float32 Color.
-   - **RoboLab & RoboDojo (IsaacSim Cohort)**: In-process persistent IsaacSim runtimes (`headless.rendering.kit`, `threads=2`, deferred rendering, RoboDojo `motion_planner_batch` release + `REAL_MAP=[512,384]`, RoboLab `640×360`), warm reuse (`reset_eval_state()` + `reset(seed)`), and `slots_per_worker=8` Cohort multi-slot packing (up to 8 GRPO rollouts per IsaacSim process with native `TiledCamera` and 0.00 mm / 0-step idle-slot PhysX isolation; `*_random` tasks automatically respect upstream's 5-slot cap).
+   - **RoboLab & RoboDojo (PEAR Single-Slot + CUDA MPS)**: Persistent `slots_per_worker=1` IsaacSim runtimes (`isaac_pear.py`: single-threaded `presize_fd_table(16384)`, `present/enabled=false`, `shrink_openexr_pools(2)`, `libno_inotify.so`, per-GPU `MPSDaemon`, and pre-warmed per-worker `--portable --portable-root` caches in RAM), with RoboDojo IK-only `CuroboPlanner` + closed-loop waypoint `MotionController` and RoboLab dynamic straight-elbow DLS damping.
    - Setting `record_artifacts=True` preserves full frame capture and MP4/rollout artifacts for evaluation.
 4. **Zero-Base64 binary transport**:
    When a client sends `Accept: application/vnd.rpent.execute+octet-stream`, both `POST /sessions/open` and `POST /sessions/{sid}/execute` stream a length-prefixed binary frame (`[u32 meta_len][utf8 JSON meta][u32 num_images][u32 img_len][raw PNG bytes]...`), with Base64 JSON fallback when not requested. `EpisodeConversation` stores lightweight `rpent-image://<fid>` placeholders plus raw PNG `bytes` references without eager Base64 encoding or deep copies across turns.

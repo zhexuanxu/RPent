@@ -49,6 +49,14 @@ _OOM_ERROR_TOKENS = (
     "exited early",
     "scene initialization failed",
     "zero norm quaternions",
+    "eef pose must be finite",
+    "quaternion must be finite",
+    "scene diverged",
+    "physics diverged on initial state",
+    "unstableerror",
+    "all scene unstable",
+    "physxbrokenerror",
+    "rpc timed out",
 )
 
 
@@ -77,6 +85,13 @@ class _NvmlMemory(ctypes.Structure):
         ("total", ctypes.c_ulonglong),
         ("free", ctypes.c_ulonglong),
         ("used", ctypes.c_ulonglong),
+    ]
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [
+        ("gpu", ctypes.c_uint),
+        ("memory", ctypes.c_uint),
     ]
 
 
@@ -128,7 +143,8 @@ class _GpuVramMonitor:
         cnt = ctypes.c_uint()
         if lib.nvmlDeviceGetCount_v2(ctypes.byref(cnt)) != 0:
             return {}
-        raw: dict[int, float] = {}
+        entries: list[tuple[int, float, bool]] = []
+        has_util_fn = hasattr(lib, "nvmlDeviceGetUtilizationRates")
         for idx in range(cnt.value):
             handle = ctypes.c_void_p()
             if lib.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(handle)) != 0:
@@ -136,7 +152,22 @@ class _GpuVramMonitor:
             mem = _NvmlMemory()
             if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
                 continue
-            raw[idx] = float(mem.free) / (1024.0 * 1024.0)
+            util_ok = True
+            if has_util_fn:
+                util = _NvmlUtilization()
+                util_ok = (
+                    lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) == 0
+                )
+            entries.append((idx, float(mem.free) / (1024.0 * 1024.0), util_ok))
+        if any(u for _, _, u in entries) and not all(u for _, _, u in entries):
+            raw = {
+                cuda_ord: free_mib
+                for cuda_ord, (_, free_mib, _) in enumerate(
+                    e for e in entries if e[2]
+                )
+            }
+        else:
+            raw = {idx: free_mib for idx, free_mib, _ in entries}
         return self._remap_visible(raw)
 
     def _query_nvidia_smi_sync(self) -> dict[int, float]:
@@ -144,7 +175,7 @@ class _GpuVramMonitor:
             proc = subprocess.run(
                 [
                     "nvidia-smi",
-                    "--query-gpu=index,memory.free",
+                    "--query-gpu=index,memory.free,utilization.gpu",
                     "--format=csv,noheader,nounits",
                 ],
                 capture_output=True,
@@ -154,11 +185,22 @@ class _GpuVramMonitor:
             )
             if proc.returncode != 0:
                 return {}
-            raw: dict[int, float] = {}
+            entries: list[tuple[int, float, bool]] = []
             for line in proc.stdout.splitlines():
                 parts = [p.strip() for p in line.split(",")]
-                if len(parts) == 2:
-                    raw[int(parts[0])] = float(parts[1])
+                if len(parts) >= 2 and parts[0].isdecimal():
+                    util_str = parts[2] if len(parts) >= 3 else "0"
+                    util_ok = util_str.replace(".", "", 1).isdecimal()
+                    entries.append((int(parts[0]), float(parts[1]), util_ok))
+            if any(u for _, _, u in entries) and not all(u for _, _, u in entries):
+                raw = {
+                    cuda_ord: free_mib
+                    for cuda_ord, (_, free_mib, _) in enumerate(
+                        e for e in entries if e[2]
+                    )
+                }
+            else:
+                raw = {idx: free_mib for idx, free_mib, _ in entries}
             return self._remap_visible(raw)
         except Exception:
             return {}

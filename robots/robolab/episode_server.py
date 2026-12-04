@@ -31,6 +31,11 @@ if __package__ in (None, ""):
 
 import numpy as np  # noqa: E402
 
+from robots.rl.pool.isaac_pear import (  # noqa: E402
+    PEAR_ISAAC_KIT_FLAGS,
+    configure_cuda_visible_devices,
+    launch_isaac_app,
+)
 from robots.robolab.access import CAMERAS, require_isaac_eula  # noqa: E402
 from robots.robolab.geometry import inner_pad_center, root_control_action  # noqa: E402
 from rpent.utils.logging import get_logger  # noqa: E402
@@ -52,16 +57,19 @@ _FAST_KIT_FLAGS = (
     "--/rtx/hydra/materialSyncLoads=true",
 )
 _COMMON_KIT_FLAGS = (
-    "--/renderer/multiGpu/enabled=false",
-    "--/renderer/multiGpu/autoEnable=false",
-    "--/app/livestream/enabled=false",
+    *PEAR_ISAAC_KIT_FLAGS,
+    "--/physics/cudaDevice=0",
     "--/physics/numThreads=2",
     "--/persistent/physics/numThreads=2",
 )
+# PEAR DROID absolute-IK straight-elbow damping (panda_joint4 > -1.0 -> 0.05 else 0.01).
+_ELBOW_JOINT_NAME = "panda_joint4"
+_ELBOW_STRAIGHT_RAD = -1.0
+_IK_DAMPING_DEFAULT = 0.01
+_IK_DAMPING_STRAIGHT = 0.05
 # Multiple render passes after suppressed stepping flush DLAA/TAA temporal history
 # cleanly on moving wrist cameras and eliminate first-frame speckle noise.
 _RENDER_FLUSH_FRAMES = 3
-_MIN_COHORT_ENV_SPACING = 15.0
 
 
 def _resolve_render_quality(render_quality: str | None) -> str:
@@ -79,6 +87,8 @@ def _numpy(value) -> np.ndarray:
     """Read IsaacLab's tensor data under either native buffer backend."""
     if isinstance(value, np.ndarray):
         return value
+    if isinstance(value, (np.generic, float, int)):
+        return np.asarray(value)
     import torch
 
     if not isinstance(value, torch.Tensor):
@@ -163,19 +173,6 @@ def _table_top(env, slot_id: int = 0) -> np.ndarray:
     top = np.asarray(extent.GetMidpoint())
     top[2] = extent.GetMax()[2]
     return top
-
-
-def _slice_scene_state(state: dict[str, Any], env_ids: Any) -> dict[str, Any]:
-    """Recursively index ``InteractiveScene.get_state()`` tensors along dim 0."""
-    out: dict[str, Any] = {}
-    for key, value in state.items():
-        if isinstance(value, dict):
-            out[key] = _slice_scene_state(value, env_ids)
-        elif hasattr(value, "clone"):
-            out[key] = value[env_ids].clone()
-        else:
-            out[key] = value
-    return out
 
 
 @contextmanager
@@ -359,14 +356,22 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
         self.instruction = instruction
         self.step_count = 0
+        self._diverged = False
+        self._last_finite_motion: dict[str, Any] | None = None
         self.robot = env.scene["robot"]
         self._body_indices = {
             name: self.robot.body_names.index(name)
             for name in ("panda_link0", "base_link", *_JAWS)
         }
         self._finger_index = self.robot.joint_names.index("finger_joint")
+        self._elbow_index = (
+            self.robot.joint_names.index(_ELBOW_JOINT_NAME)
+            if _ELBOW_JOINT_NAME in self.robot.joint_names
+            else None
+        )
         self._pad_offsets = _pad_offsets(self.robot.cfg.spawn.usd_path)
         self._calibration = self._measure_calibration()
+        self._last_finite_motion = self.get_motion_state()
         wrist = _prim(env, env.cfg.scene.wrist_cam, slot_id=self.slot_id)
         if wrist.GetParent().GetName() != "base_link":
             raise ValueError("RoboLab wrist_cam must be attached to the DROID flange")
@@ -474,6 +479,20 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         }
 
     def get_status(self) -> dict[str, Any]:
+        if self._diverged:
+            last_score = (
+                float(self._last_finite_motion["status"].get("score", 0.0))
+                if self._last_finite_motion is not None
+                else 0.0
+            )
+            return {
+                "step": self.step_count,
+                "success": False,
+                "terminated": False,
+                "truncated": True,
+                "score": last_score,
+                "env_end_reason": "physics_diverged",
+            }
         verdict = self.env.get_env_results()[self.slot_id]["success"]
         status = episode_status(
             self.step_count, self.meta["max_episode_steps"], verdict
@@ -481,17 +500,54 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         status["score"] = _read_subtask_score(self.env, self.slot_id)
         return status
 
+    def _readings_finite(
+        self, xyz: np.ndarray, quat: np.ndarray, finger_pos: np.ndarray
+    ) -> bool:
+        if (
+            not np.isfinite(xyz).all()
+            or not np.isfinite(quat).all()
+            or not np.isfinite(finger_pos).all()
+        ):
+            return False
+        norms = np.linalg.norm(quat, axis=-1)
+        return bool(np.all(norms >= 1e-6))
+
+    def _apply_ik_damping(self) -> None:
+        if self._elbow_index is None:
+            return
+        try:
+            unwrapped = getattr(self.env, "unwrapped", self.env)
+            term = unwrapped.action_manager.get_term("arm_action")
+            ik_params = term.cfg.controller.ik_params
+            elbow_rad = float(_numpy(self.robot.data.joint_pos[self.slot_id, self._elbow_index]))
+            ik_params["lambda_val"] = (
+                _IK_DAMPING_STRAIGHT
+                if elbow_rad > _ELBOW_STRAIGHT_RAD
+                else _IK_DAMPING_DEFAULT
+            )
+        except Exception:
+            pass
+
     def get_motion_state(self) -> dict[str, Any]:
+        if self._diverged and self._last_finite_motion is not None:
+            return {**self._last_finite_motion, "status": self.get_status()}
         data = self.robot.data
         idx = self.slot_id
         indices = [self._body_indices[name] for name in ("base_link", *_JAWS)]
         xyz = _numpy(data.body_pos_w[idx, indices])
         quat = _numpy(data.body_quat_w[idx, indices])
+        finger_raw = _numpy(data.joint_pos[idx, self._finger_index])
+        if not self._readings_finite(xyz, quat, finger_raw):
+            self._diverged = True
+            if self._runtime is not None:
+                self._runtime._slot_diverged.add(idx)
+                self._runtime._scene_failed = True
+            if self._last_finite_motion is not None:
+                return {**self._last_finite_motion, "status": self.get_status()}
+            raise RuntimeError("RoboLab physics diverged on initial state")
         pads = xyz[1:] + rotation_from_wxyz(quat[1:]).apply(self._pad_offsets)
-        native_close = float(_numpy(data.joint_pos[idx, self._finger_index])) / (
-            np.pi / 4
-        )
-        return {
+        native_close = float(finger_raw) / (np.pi / 4)
+        state = {
             "flange_world_xyz": xyz[0],
             "flange_quaternion_wxyz": quat[0],
             "tcp_world_xyz": pads.mean(axis=0),
@@ -499,6 +555,8 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
             "opening": float(np.clip(1 - native_close, 0, 1)),
             "status": self.get_status(),
         }
+        self._last_finite_motion = state
+        return state
 
     def get_obs(self) -> dict[str, Any]:
         if self._runtime is not None:
@@ -568,14 +626,23 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
             opening,
             *self._root_pose(),
         )
-        if self._runtime is not None:
-            self._runtime.step_slot(self.slot_id, action)
-        else:
-            self.env.step(
-                torch.as_tensor(
-                    action[None, :], dtype=torch.float32, device=self.env.device
+        self._apply_ik_damping()
+        try:
+            if self._runtime is not None:
+                self._runtime.step_slot(self.slot_id, action)
+            else:
+                self.env.step(
+                    torch.as_tensor(
+                        action[None, :], dtype=torch.float32, device=self.env.device
+                    )
                 )
-            )
+        except torch.linalg.LinAlgError:
+            self.step_count += 1
+            self._diverged = True
+            if self._runtime is not None:
+                self._runtime._slot_diverged.add(self.slot_id)
+                self._runtime._scene_failed = True
+            return self.get_motion_state()
         self.step_count += 1
         return self.get_motion_state()
 
@@ -610,29 +677,8 @@ def _install_contact_object_guard() -> None:
     robolab_cfg_mod.create_contact_sensors = _safe_create_contact_sensors
 
 
-def _ensure_tiled_camera_cfg(camera_cfg: Any) -> Any:
-    """Promote plain ``CameraCfg`` to ``TiledCameraCfg`` for multi-env Cohort packing."""
-    if type(camera_cfg).__name__ == "TiledCameraCfg":
-        return camera_cfg
-    try:
-        from isaaclab.sensors import TiledCameraCfg
-
-        kwargs = {
-            "prim_path": camera_cfg.prim_path,
-            "height": camera_cfg.height,
-            "width": camera_cfg.width,
-            "data_types": list(camera_cfg.data_types),
-            "spawn": camera_cfg.spawn,
-            "offset": camera_cfg.offset,
-            "update_period": getattr(camera_cfg, "update_period", 0.0),
-        }
-        return TiledCameraCfg(**kwargs)
-    except Exception:
-        return camera_cfg
-
-
 class RoboLabEpisodeRuntime:
-    """Own one Isaac application with warm reuse, deferred rendering, and Cohort multi-slot."""
+    """PEAR single-slot IsaacLab RoboLab DROID runtime (1 App = 1 slot + CUDA MPS)."""
 
     def __init__(
         self,
@@ -642,19 +688,24 @@ class RoboLabEpisodeRuntime:
         render_quality: str | None = None,
         slots_per_worker: int = 1,
     ) -> None:
+        if int(slots_per_worker) > 1:
+            raise ValueError("RoboLab PEAR runtime requires slots_per_worker == 1")
         require_isaac_eula()
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         self._render_quality = _resolve_render_quality(render_quality)
-        self._slots_per_worker = max(1, int(slots_per_worker))
+        self._slots_per_worker = 1
         self._default_render_size = (
             (640, 360) if self._render_quality == "fast" else (768, 432)
         )
 
         kit_parts = list(_COMMON_KIT_FLAGS)
+        portable_root = os.environ.get("RPENT_ISAAC_PORTABLE_ROOT", "").strip()
+        if portable_root:
+            kit_parts.extend(["--portable", "--portable-root", portable_root])
         if self._render_quality == "fast":
             kit_parts.extend(_FAST_KIT_FLAGS)
         if cuda_device is not None:
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(cuda_device)
+            configure_cuda_visible_devices(cuda_device)
             kit_parts.append(f"--/renderer/activeGpu={cuda_device}")
         extra_kit_args = os.environ.get("RPENT_ISAAC_KIT_ARGS", "").strip()
         if extra_kit_args:
@@ -668,33 +719,25 @@ class RoboLabEpisodeRuntime:
         self._scratch_dir = scratch_dir
         if scratch_dir is not None:
             scratch_dir.mkdir(exist_ok=True)
-        self._app = AppLauncher(
+        self._app = launch_isaac_app(
+            AppLauncher,
             headless=True,
             enable_cameras=True,
             device="cuda:0",
             renderer="realtime",
             kit_args=kit_args,
-        ).app
+        )
         self._scene: Any = None
         self._scene_key: tuple[Any, ...] | None = None
-        self._scene_num_envs: int = 0
         self._active_cameras: tuple[str, ...] = CAMERAS
         self._instruction: str = ""
         self._defer_render: bool = True
         self._render_dirty: bool = True
         self._scratch: TemporaryDirectory[str] | None = None
         self._scene_failed = False
-        # Cohort slot bookkeeping
-        self._session_to_slot: dict[str, int] = {}
-        self._slot_to_session: dict[int, str] = {}
-        self._slot_stepped: set[int] = set()
+        self._slot_diverged: set[int] = set()
         self._slot_last_action: dict[int, np.ndarray] = {}
-        self._cached_init_seed: int | None = None
-        self._cached_init_rel_state: dict[str, Any] | None = None
-
-    # ------------------------------------------------------------------
-    # Deferred rendering & per-slot PhysX isolation helpers
-    # ------------------------------------------------------------------
+        self._active_session: str | None = None
 
     def flush_render_if_dirty(self) -> None:
         """Execute RTX render passes + camera readback when scene state changed."""
@@ -710,72 +753,8 @@ class RoboLabEpisodeRuntime:
                 update_fn(0.0, force_recompute=True)
         self._render_dirty = False
 
-    def _snapshot_eval_state(self, env: Any, env_ids: list[int]) -> dict[str, Any]:
-        frozen = getattr(env, "_frozen_envs", None)
-        pre_frozen = getattr(env, "_pre_step_frozen", None)
-        results = getattr(env, "_env_results", {})
-        term_step = getattr(env, "_env_term_step", {})
-        return {
-            "frozen": {eid: bool(frozen[eid]) for eid in env_ids}
-            if frozen is not None
-            else {},
-            "pre_frozen": {eid: bool(pre_frozen[eid]) for eid in env_ids}
-            if pre_frozen is not None
-            else {},
-            "results": {eid: results[eid] for eid in env_ids if eid in results},
-            "term_step": {eid: term_step[eid] for eid in env_ids if eid in term_step},
-        }
-
-    def _restore_eval_state(
-        self, env: Any, env_ids: list[int], snap: dict[str, Any]
-    ) -> None:
-        frozen = getattr(env, "_frozen_envs", None)
-        pre_frozen = getattr(env, "_pre_step_frozen", None)
-        results = getattr(env, "_env_results", None)
-        term_step = getattr(env, "_env_term_step", None)
-        for eid in env_ids:
-            if frozen is not None and eid in snap["frozen"]:
-                frozen[eid] = snap["frozen"][eid]
-            if pre_frozen is not None and eid in snap["pre_frozen"]:
-                pre_frozen[eid] = snap["pre_frozen"][eid]
-            if isinstance(results, dict):
-                if eid in snap["results"]:
-                    results[eid] = snap["results"][eid]
-                else:
-                    results.pop(eid, None)
-            if isinstance(term_step, dict):
-                if eid in snap["term_step"]:
-                    term_step[eid] = snap["term_step"][eid]
-                else:
-                    term_step.pop(eid, None)
-
-    def _clear_slot_eval_state(self, env: Any, slot_id: int) -> None:
-        frozen = getattr(env, "_frozen_envs", None)
-        pre_frozen = getattr(env, "_pre_step_frozen", None)
-        if frozen is not None:
-            frozen[slot_id] = False
-        if pre_frozen is not None:
-            pre_frozen[slot_id] = False
-        results = getattr(env, "_env_results", None)
-        if isinstance(results, dict):
-            results.pop(slot_id, None)
-        term_step = getattr(env, "_env_term_step", None)
-        if isinstance(term_step, dict):
-            term_step.pop(slot_id, None)
-        _reset_subtask_tracker(env, [slot_id])
-
-    @staticmethod
-    def _sync_sim_after_reset(env: Any) -> None:
-        """Propagate PhysX reset_to/write_data_to_sim state into IsaacLab tensor views."""
-        sim = getattr(env, "sim", None)
-        if sim is not None and callable(getattr(sim, "forward", None)):
-            sim.forward()
-        scene = getattr(env, "scene", None)
-        if scene is not None and callable(getattr(scene, "update", None)):
-            scene.update(dt=0.0)
-
     def _default_hold_action(self, env: Any, slot_id: int) -> np.ndarray:
-        """Compute a zero-motion hold action for an idle Cohort slot."""
+        """Compute a zero-motion hold action for ``slot_id``."""
         cached = self._slot_last_action.get(slot_id)
         if cached is not None:
             return cached
@@ -794,8 +773,6 @@ class RoboLabEpisodeRuntime:
             or not np.isfinite(root_quat).all()
             or float(np.linalg.norm(root_quat)) < 1e-6
         ):
-            # Isolate one corrupted idle slot so it never crashes sibling slots
-            # in the same Cohort worker; zero-motion neutral hold action.
             return np.zeros(7, dtype=np.float64)
         root_rot = rotation_from_wxyz(root_quat).as_matrix()
         native_close = float(_numpy(robot.data.joint_pos[slot_id, finger_idx])) / (
@@ -811,155 +788,29 @@ class RoboLabEpisodeRuntime:
         )
 
     def step_slot(self, slot_id: int, action: np.ndarray) -> None:
-        """Step ``slot_id`` by 1 action while mathematically freezing all idle slots."""
+        """Step the single-slot RoboLab scene with deferred camera rendering."""
         import torch
 
         env = self._scene
         if env is None:
             raise RuntimeError("RoboLab scene is not initialized")
-        num_envs = self._scene_num_envs
         self._slot_last_action[slot_id] = np.asarray(action, dtype=np.float64).copy()
-        self._slot_stepped.add(slot_id)
-
-        if num_envs <= 1:
-            tensor = torch.as_tensor(
-                action[None, :], dtype=torch.float32, device=env.device
-            )
-            with _suppress_sim_render(env, enabled=self._defer_render):
-                env.step(tensor)
-            self._render_dirty = True
-            return
-
-        idle_ids = [i for i in range(num_envs) if i != slot_id]
-        idle_tensor = torch.tensor(idle_ids, dtype=torch.long, device=env.device)
-
-        # Snapshot all idle slots' exact PhysX state + episode length + eval verdicts.
-        saved_scene = _slice_scene_state(
-            env.scene.get_state(is_relative=False), idle_tensor
+        tensor = torch.as_tensor(
+            action[None, :], dtype=torch.float32, device=env.device
         )
-        ep_len = getattr(env, "episode_length_buf", None)
-        saved_ep_len = ep_len[idle_tensor].clone() if ep_len is not None else None
-        saved_eval = self._snapshot_eval_state(env, idle_ids)
-
-        # Temporarily mark idle slots as already frozen before env.step() so
-        # EventTracker and SubtaskCompletionRecorderTerm skip idle slots cleanly.
-        frozen = getattr(env, "_frozen_envs", None)
-        if frozen is not None:
-            frozen[idle_tensor] = True
-        pre_frozen = getattr(env, "_pre_step_frozen", None)
-        if pre_frozen is not None:
-            pre_frozen[idle_tensor] = True
-
-        batched = np.stack(
-            [
-                action if i == slot_id else self._default_hold_action(env, i)
-                for i in range(num_envs)
-            ],
-            axis=0,
-        )
-        action_tensor = torch.as_tensor(batched, dtype=torch.float32, device=env.device)
-        try:
-            with _suppress_sim_render(env, enabled=self._defer_render):
-                env.step(action_tensor)
-        finally:
-            # Restore idle slots to exact pre-step state (0.00 mm / 0-step drift).
-            env.scene.reset_to(saved_scene, env_ids=idle_tensor, is_relative=False)
-            env.scene.write_data_to_sim()
-            self._sync_sim_after_reset(env)
-            if ep_len is not None and saved_ep_len is not None:
-                ep_len[idle_tensor] = saved_ep_len
-            self._restore_eval_state(env, idle_ids, saved_eval)
-            self._render_dirty = True
-
-    def _reset_single_slot(self, slot_id: int, seed: int) -> None:
-        """Reset only ``slot_id`` without disturbing any other active Cohort slots."""
-        import torch
-
-        env = self._scene
-        other_active = [
-            s for s in self._slot_to_session if s != slot_id
-        ]
-        # Fast path 1: no other slots active -> full clean reset_eval_state() + reset(seed).
-        if not other_active:
-            with _suppress_sim_render(env, enabled=self._defer_render):
-                env.reset_eval_state()
-                env.reset(seed=seed)
-            _reset_subtask_tracker(env, list(range(self._scene_num_envs)))
-            self._slot_stepped.clear()
-            self._slot_last_action.clear()
-            self._cached_init_seed = int(seed)
-            slot0 = torch.tensor([0], dtype=torch.long, device=env.device)
-            self._cached_init_rel_state = _slice_scene_state(
-                env.scene.get_state(is_relative=True), slot0
-            )
-            self._render_dirty = True
-            return
-
-        # Fast path 2: same seed as the cohort's reset AND this slot has never been stepped.
-        if (
-            self._cached_init_seed == int(seed)
-            and slot_id not in self._slot_stepped
-        ):
-            self._clear_slot_eval_state(env, slot_id)
-            ep_len = getattr(env, "episode_length_buf", None)
-            if ep_len is not None:
-                ep_len[slot_id] = 0
-            self._slot_last_action.pop(slot_id, None)
-            self._render_dirty = True
-            return
-
-        # Fast path 3: same seed as the cohort's reset, slot was previously stepped ->
-        # restore from cached slot-0 relative initial state (touches ONLY slot_id).
-        slot_tensor = torch.tensor([slot_id], dtype=torch.long, device=env.device)
-        if (
-            self._cached_init_seed == int(seed)
-            and self._cached_init_rel_state is not None
-        ):
-            env.scene.reset_to(
-                self._cached_init_rel_state, env_ids=slot_tensor, is_relative=True
-            )
-            env.scene.write_data_to_sim()
-            self._sync_sim_after_reset(env)
-            self._clear_slot_eval_state(env, slot_id)
-            ep_len = getattr(env, "episode_length_buf", None)
-            if ep_len is not None:
-                ep_len[slot_id] = 0
-            self._slot_stepped.discard(slot_id)
-            self._slot_last_action.pop(slot_id, None)
-            self._render_dirty = True
-            return
-
-        # General path: different seed while other slots are active -> snapshot other
-        # slots, reset only slot_id via IsaacLab _reset_idx, and restore other slots.
-        other_tensor = torch.tensor(other_active, dtype=torch.long, device=env.device)
-        saved_other = _slice_scene_state(
-            env.scene.get_state(is_relative=False), other_tensor
-        )
-        ep_len = getattr(env, "episode_length_buf", None)
-        saved_ep_len = ep_len[other_tensor].clone() if ep_len is not None else None
-        saved_eval = self._snapshot_eval_state(env, other_active)
-        try:
-            with _suppress_sim_render(env, enabled=self._defer_render):
-                if callable(getattr(env, "seed", None)):
-                    env.seed(int(seed))
-                env._reset_idx(slot_tensor)
-        finally:
-            env.scene.reset_to(saved_other, env_ids=other_tensor, is_relative=False)
-            env.scene.write_data_to_sim()
-            self._sync_sim_after_reset(env)
-            if ep_len is not None and saved_ep_len is not None:
-                ep_len[other_tensor] = saved_ep_len
-            self._restore_eval_state(env, other_active, saved_eval)
-        self._clear_slot_eval_state(env, slot_id)
-        if ep_len is not None:
-            ep_len[slot_id] = 0
-        self._slot_stepped.discard(slot_id)
-        self._slot_last_action.pop(slot_id, None)
+        with _suppress_sim_render(env, enabled=self._defer_render):
+            env.step(tensor)
         self._render_dirty = True
 
-    # ------------------------------------------------------------------
-    # Episode lifecycle
-    # ------------------------------------------------------------------
+    def _reset_scene(self, seed: int, *, initial: bool = False) -> None:
+        env = self._scene
+        with _suppress_sim_render(env, enabled=self._defer_render and not initial):
+            env.reset_eval_state()
+            env.reset(seed=int(seed))
+        _reset_subtask_tracker(env, [0])
+        self._slot_diverged.clear()
+        self._slot_last_action.clear()
+        self._render_dirty = True
 
     def open_episode(
         self,
@@ -974,7 +825,7 @@ class RoboLabEpisodeRuntime:
         randomize_shoulder_camera: bool = False,
         session_id: str | None = None,
     ) -> RoboLabEpisodeEnvFacade:
-        """Open (or warm-reuse / Cohort-allocate) a seeded RoboLab episode."""
+        """Open (or warm-reuse) a single-slot seeded RoboLab episode."""
         if max_episode_steps <= 0:
             raise ValueError("max episode steps must be positive")
         if self._scene_failed:
@@ -985,7 +836,6 @@ class RoboLabEpisodeRuntime:
         import copy
         import hashlib
 
-        import torch
         from robolab.constants import set_output_dir
         from robolab.core.environments.config import parse_env_cfg
         from robolab.core.environments.runtime import create_env
@@ -993,8 +843,6 @@ class RoboLabEpisodeRuntime:
             auto_register_droid_abs_ik_envs,
         )
 
-        # Resolve active shoulder camera (default left; optional 50/50 left/right
-        # randomization in Stage 3 with zero extra camera VRAM).
         env_rand = (
             os.environ.get("RPENT_ROBOLAB_RANDOMIZE_SHOULDER", "").strip().lower()
         )
@@ -1018,36 +866,12 @@ class RoboLabEpisodeRuntime:
         width = int(render_width or self._default_render_size[0])
         height = int(render_height or self._default_render_size[1])
         native_recording = save_dir is not None
-        num_envs = (
-            self._slots_per_worker
-            if (session_id is not None and not native_recording)
-            else 1
-        )
-        scene_key = (
-            task,
-            active_shoulder,
-            width,
-            height,
-            num_envs,
-            native_recording,
-        )
+        scene_key = (task, active_shoulder, width, height, native_recording)
 
-        # Warm reuse / Cohort slot allocation when scene matches!
-        if self._scene is not None and self._scene_key == scene_key:
-            sid = session_id or "__default__"
-            if sid in self._session_to_slot:
-                self.close_slot(sid)
-            free_slots = [
-                i for i in range(self._scene_num_envs) if i not in self._slot_to_session
-            ]
-            if not free_slots:
-                raise RuntimeError(
-                    f"RoboLab Cohort worker full ({self._scene_num_envs} active slots)"
-                )
-            slot_id = free_slots[0]
-            self._reset_single_slot(slot_id, int(seed))
-            self._session_to_slot[sid] = slot_id
-            self._slot_to_session[slot_id] = sid
+        if self._scene is not None and self._scene_key == scene_key and not self._slot_diverged:
+            self._reset_scene(int(seed))
+            self.flush_render_if_dirty()
+            self._active_session = session_id or "__default__"
             return RoboLabEpisodeEnvFacade(
                 self._scene,
                 self._instruction,
@@ -1057,20 +881,15 @@ class RoboLabEpisodeRuntime:
                     "max_episode_steps": int(max_episode_steps),
                     "native_max_episode_steps": int(self._scene.max_episode_length),
                     "device_id": self.device,
-                    "num_envs": self._scene_num_envs,
-                    "slot_id": slot_id,
+                    "num_envs": 1,
+                    "slot_id": 0,
                 },
                 cameras=self._active_cameras,
-                slot_id=slot_id,
+                slot_id=0,
                 runtime=self,
-                effective_slots=self._scene_num_envs,
+                effective_slots=1,
             )
 
-        if self._slot_to_session:
-            raise RuntimeError(
-                f"Cannot switch RoboLab scene to {task!r} while "
-                f"{len(self._slot_to_session)} Cohort slots remain open"
-            )
         self._release_scene()
 
         try:
@@ -1087,14 +906,9 @@ class RoboLabEpisodeRuntime:
                 task,
                 device="cuda:0",
                 seed=int(seed),
-                num_envs=num_envs,
+                num_envs=1,
                 use_fabric=True,
             )
-            if num_envs > 1 and hasattr(cfg.scene, "env_spacing"):
-                cfg.scene.env_spacing = max(
-                    float(getattr(cfg.scene, "env_spacing", 4.0) or 4.0),
-                    _MIN_COHORT_ENV_SPACING,
-                )
             step_dt = float(getattr(cfg.sim, "dt", 0.0)) * int(
                 getattr(cfg.decimation, "value", getattr(cfg, "decimation", 0))
             )
@@ -1137,7 +951,6 @@ class RoboLabEpisodeRuntime:
                     cfg.observations.image_obs = None
                 if hasattr(cfg.scene, "lazy_sensor_update"):
                     cfg.scene.lazy_sensor_update = True
-            # Disable unused 3rd viewport camera to reclaim an entire RTX RenderProduct.
             if hasattr(cfg.scene, "egocentric_mirrored_camera"):
                 cfg.scene.egocentric_mirrored_camera = None
             if hasattr(cfg, "observations") and hasattr(
@@ -1175,35 +988,19 @@ class RoboLabEpisodeRuntime:
                 camera.data_types = list(
                     dict.fromkeys((*camera.data_types, "distance_to_image_plane"))
                 )
-                if num_envs > 1:
-                    setattr(cfg.scene, name, _ensure_tiled_camera_cfg(camera))
 
             env, cfg = create_env(cfg, policy="rpent", renderer="realtime")
             self._scene = env
             self._scene_key = scene_key
-            self._scene_num_envs = int(num_envs)
             self._active_cameras = active_cameras
             self._instruction = _resolve_robolab_instruction(
                 cfg.instruction, tier="specific"
             )
             self._defer_render = not native_recording
-            self._slot_stepped.clear()
-            self._slot_last_action.clear()
-
-            env.reset_eval_state()
-            env.reset(seed=int(seed))
-            _reset_subtask_tracker(env, list(range(self._scene_num_envs)))
-            self._cached_init_seed = int(seed)
-            slot0 = torch.tensor([0], dtype=torch.long, device=env.device)
-            self._cached_init_rel_state = _slice_scene_state(
-                env.scene.get_state(is_relative=True), slot0
-            )
-            self._render_dirty = True
+            self._reset_scene(int(seed), initial=True)
             self.flush_render_if_dirty()
 
-            sid = session_id or "__default__"
-            self._session_to_slot[sid] = 0
-            self._slot_to_session[0] = sid
+            self._active_session = session_id or "__default__"
             return RoboLabEpisodeEnvFacade(
                 env,
                 self._instruction,
@@ -1213,13 +1010,13 @@ class RoboLabEpisodeRuntime:
                     "max_episode_steps": int(max_episode_steps),
                     "native_max_episode_steps": int(env.max_episode_length),
                     "device_id": self.device,
-                    "num_envs": self._scene_num_envs,
+                    "num_envs": 1,
                     "slot_id": 0,
                 },
                 cameras=active_cameras,
                 slot_id=0,
                 runtime=self,
-                effective_slots=self._scene_num_envs,
+                effective_slots=1,
             )
         except BaseException:
             self._scene_failed = True
@@ -1233,13 +1030,9 @@ class RoboLabEpisodeRuntime:
         env, self._scene = self._scene, None
         scratch, self._scratch = self._scratch, None
         self._scene_key = None
-        self._scene_num_envs = 0
-        self._session_to_slot.clear()
-        self._slot_to_session.clear()
-        self._slot_stepped.clear()
+        self._active_session = None
+        self._slot_diverged.clear()
         self._slot_last_action.clear()
-        self._cached_init_seed = None
-        self._cached_init_rel_state = None
         self._render_dirty = True
         try:
             if env is not None:
@@ -1273,20 +1066,19 @@ class RoboLabEpisodeRuntime:
                 scratch.cleanup()
 
     def close_slot(self, session_id: str) -> None:
-        """Release one Cohort slot while keeping the Isaac scene warm for reuse."""
-        slot_id = self._session_to_slot.pop(session_id, None)
-        if slot_id is not None:
-            self._slot_to_session.pop(slot_id, None)
-            self._slot_last_action.pop(slot_id, None)
-        if self._scene_failed:
+        """Release the active single-slot episode while keeping healthy scenes warm."""
+        if self._active_session == session_id:
+            self._active_session = None
+        self._slot_last_action.clear()
+        if self._scene_failed or self._slot_diverged:
+            self._scene_failed = True
             self._release_scene()
             raise RuntimeError(
                 "RoboLab scene initialization failed; restart the worker"
             )
 
     def close_episode(self) -> None:
-        """Release the active single-slot episode while keeping the scene warm if healthy."""
-        self.close_slot("__default__")
+        self.close_slot(self._active_session or "__default__")
 
     def close(self) -> None:
         """Release the scene and Isaac application."""

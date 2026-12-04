@@ -32,6 +32,18 @@ from typing import Any
 from uuid import uuid4
 
 from robots.rl.envs.registry import DEFAULT_VRAM_POLICY_GB, get_env_spec
+from robots.rl.pool.isaac_pear import (
+    APPS_PER_MPS_DAEMON,
+    MPSDaemon,
+    build_no_inotify,
+    ensure_isaac_cache_template,
+    find_nvidia_vulkan_icd,
+    find_venv_nvrtc,
+    prepare_isaac_worker_cache,
+    query_gpu_uuids,
+    resolve_isaac_cache_root,
+    venv_has_isaaclab,
+)
 from robots.rl.pool.vram import (
     SimPoolCapacityError,
     _GpuVramMonitor,
@@ -76,6 +88,7 @@ class _WorkerHandle:
     replaced: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     scratch_dir: Path | None = None
+    isaac_cache_dir: Path | None = None
     retained_case: str | None = None
     slot: int | None = None
     _cleanup_task: asyncio.Task[None] | None = None
@@ -195,6 +208,8 @@ class SimPoolManager:
         render_quality: str | None = None,
         slots_per_worker: int = 1,
         multi_slot_close_timeout_s: float = 600.0,
+        open_rpc_timeout_s: float | None = None,
+        execute_rpc_timeout_s: float | None = None,
         port_base: int = DEFAULT_PORT_BASE,
         port_stride: int = DEFAULT_PORT_STRIDE,
         reward_endpoint: str | None = None,
@@ -242,6 +257,18 @@ class SimPoolManager:
         self.render_quality = resolved_quality
         self.slots_per_worker = max(1, int(slots_per_worker))
         self.multi_slot_close_timeout_s = max(0.01, float(multi_slot_close_timeout_s))
+        if open_rpc_timeout_s is None:
+            env_open_rpc = os.environ.get("RPENT_OPEN_RPC_TIMEOUT_S")
+            open_rpc_timeout_s = (
+                float(env_open_rpc) if env_open_rpc not in (None, "") else 600.0
+            )
+        if execute_rpc_timeout_s is None:
+            env_exec_rpc = os.environ.get("RPENT_EXECUTE_RPC_TIMEOUT_S")
+            execute_rpc_timeout_s = (
+                float(env_exec_rpc) if env_exec_rpc not in (None, "") else 300.0
+            )
+        self.open_rpc_timeout_s = max(0.0, float(open_rpc_timeout_s))
+        self.execute_rpc_timeout_s = max(0.0, float(execute_rpc_timeout_s))
         self.port_base = port_base
         self.port_stride = port_stride
         self.reward_endpoint = reward_endpoint
@@ -310,11 +337,99 @@ class SimPoolManager:
         self._sleeping = False
         self._sleep_generation = 0
         self._lifecycle_lock = asyncio.Lock()
+        self._mps_daemons: dict[tuple[int, int], MPSDaemon] = {}
+        self._gpu_spawn_seq: dict[int, int] = {}
+        self._no_inotify_so: Path | None = None
+        self._isaac_template_dir: Path | None = None
+        self._isaac_workers_dir: Path = (
+            resolve_isaac_cache_root() / "workers" / self._sock_dir.name
+        )
         self._spawn_sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(max_concurrent_spawns)
             if max_concurrent_spawns > 0
             else None
         )
+
+    def _uses_isaac_mps(self) -> bool:
+        return (
+            self.environment in {"robolab", "robodojo"}
+            and bool(self.gpus)
+            and os.environ.get("RPENT_DISABLE_ISAAC_MPS", "").strip().lower()
+            not in {"1", "true", "yes"}
+        )
+
+    def _uses_isaac_cache_template(self) -> bool:
+        return (
+            self.environment in {"robolab", "robodojo"}
+            and bool(self.gpus)
+            and shutil.which("nvidia-smi") is not None
+            and venv_has_isaaclab(self.sim_python)
+            and os.environ.get("RPENT_DISABLE_ISAAC_CACHE_TEMPLATE", "").strip().lower()
+            not in {"1", "true", "yes"}
+        )
+
+    async def _ensure_isaac_host_resources(self) -> None:
+        if self.environment not in {"robolab", "robodojo"}:
+            return
+        if self._no_inotify_so is None:
+            self._no_inotify_so = await asyncio.to_thread(
+                build_no_inotify, self._sock_dir / "libno_inotify.so"
+            )
+        if self._isaac_template_dir is None and self._uses_isaac_cache_template():
+            self._isaac_template_dir = await asyncio.to_thread(
+                ensure_isaac_cache_template,
+                environment=self.environment,
+                sim_python=self.sim_python,
+                gpu=self.gpus[0],
+                assets_path=self.assets_path,
+                no_inotify_so=self._no_inotify_so,
+                log_dir=self.log_dir,
+            )
+        if not self._uses_isaac_mps() or self._mps_daemons:
+            return
+        uuids = await asyncio.to_thread(query_gpu_uuids)
+        if not uuids:
+            return
+        unique_gpus = list(dict.fromkeys(self.gpus))
+        per_gpu = max(1, math.ceil(self.num_workers / max(1, len(unique_gpus))))
+        shards_per_gpu = max(1, math.ceil(per_gpu / APPS_PER_MPS_DAEMON))
+        log_root = self.log_dir if self.log_dir is not None else self._sock_dir
+        daemons_to_start: list[tuple[tuple[int, int], MPSDaemon]] = []
+        for gpu in unique_gpus:
+            gpu_uuid = uuids.get(gpu)
+            if not gpu_uuid:
+                continue
+            for shard in range(shards_per_gpu):
+                daemon = MPSDaemon(
+                    gpu=gpu,
+                    gpu_uuid=gpu_uuid,
+                    pipe_dir=self._sock_dir / "mps" / f"gpu{gpu}_{shard}",
+                    log_path=log_root / f"{self.environment}_mps_gpu{gpu}_{shard}.log",
+                )
+                daemons_to_start.append(((gpu, shard), daemon))
+        if daemons_to_start:
+            try:
+                await asyncio.gather(*(d.start() for _, d in daemons_to_start))
+            except BaseException:
+                for _, d in daemons_to_start:
+                    d.stop()
+                raise
+            for key, d in daemons_to_start:
+                self._mps_daemons[key] = d
+            logger.info(
+                "SimPoolManager(%s) started %d CUDA MPS daemon(s) on GPUs %s",
+                self.environment,
+                len(self._mps_daemons),
+                unique_gpus,
+            )
+
+    async def _stop_isaac_mps_daemons(self) -> None:
+        if not self._mps_daemons:
+            return
+        daemons = list(self._mps_daemons.values())
+        self._mps_daemons.clear()
+        self._gpu_spawn_seq.clear()
+        await asyncio.to_thread(lambda: [d.stop() for d in daemons])
 
     @property
     def _pending_open_vram_mb(self) -> dict[int, float]:
@@ -323,6 +438,7 @@ class SimPoolManager:
     async def start(self) -> None:
         if self.environment == "robopaint":
             self.reward_endpoint = require_reward_endpoint(self.reward_endpoint)
+        await self._ensure_isaac_host_resources()
         if self._sock_path.exists():
             self._sock_path.unlink()
         self._server = await asyncio.start_unix_server(
@@ -477,6 +593,47 @@ class SimPoolManager:
         env["RPENT_RENDER_QUALITY"] = self.render_quality
         if curobo_url:
             env["RPENT_CUROBO_ENDPOINT"] = curobo_url
+        if self.environment in {"robolab", "robodojo"}:
+            env.pop("OV_CACHE_DIR", None)
+            env.pop("DISPLAY", None)
+            env["OMP_NUM_THREADS"] = "4"
+            vk_icd = find_nvidia_vulkan_icd()
+            if vk_icd:
+                env["VK_ICD_FILENAMES"] = vk_icd
+            if self._isaac_template_dir is not None:
+                isaac_cache_dir = self._isaac_workers_dir / f"worker-{wid}"
+                handle.isaac_cache_dir = isaac_cache_dir
+                cache_env = await asyncio.to_thread(
+                    prepare_isaac_worker_cache,
+                    self._isaac_template_dir,
+                    isaac_cache_dir,
+                )
+                env.update(cache_env)
+            else:
+                xdg_rt = Path("/tmp/xdg-runtime")
+                try:
+                    xdg_rt.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    env.setdefault("XDG_RUNTIME_DIR", str(xdg_rt))
+                except OSError:
+                    pass
+            if gpu is not None and self._mps_daemons:
+                shards = [s for (g, s) in sorted(self._mps_daemons) if g == gpu]
+                if shards:
+                    seq = self._gpu_spawn_seq.get(gpu, 0)
+                    self._gpu_spawn_seq[gpu] = seq + 1
+                    shard = shards[(seq // APPS_PER_MPS_DAEMON) % len(shards)]
+                    self._mps_daemons[(gpu, shard)].apply_worker_env(env)
+            preloads: list[str] = []
+            nvrtc = find_venv_nvrtc(self.sim_python)
+            if nvrtc:
+                preloads.append(nvrtc)
+            if self._no_inotify_so is not None and self._no_inotify_so.is_file():
+                preloads.append(str(self._no_inotify_so))
+            if preloads:
+                prev_preload = env.get("LD_PRELOAD", "").strip()
+                if prev_preload:
+                    preloads.append(prev_preload)
+                env["LD_PRELOAD"] = ":".join(preloads)
 
         try:
             if scratch_dir is not None:
@@ -585,12 +742,14 @@ class SimPoolManager:
                     handle.proc.terminate()
             except ProcessLookupError:
                 pass
+            reaped_on_term = False
             if callable(wait_fn):
                 try:
                     wait_fn(timeout=3.0)
+                    reaped_on_term = True
                 except Exception:
-                    pass
-            if handle.proc.poll() is None:
+                    reaped_on_term = False
+            if not reaped_on_term and handle.proc.poll() is None:
                 try:
                     if isinstance(pid, int) and pid > 0 and os.name == "posix":
                         try:
@@ -618,6 +777,8 @@ class SimPoolManager:
             )
         elif handle.scratch_dir is not None and handle.scratch_dir.exists():
             shutil.rmtree(handle.scratch_dir)
+        if handle.isaac_cache_dir is not None and handle.isaac_cache_dir.exists():
+            shutil.rmtree(handle.isaac_cache_dir, ignore_errors=True)
 
     async def _finish_cleanup(self, handle: _WorkerHandle) -> None:
         try:
@@ -863,6 +1024,39 @@ class SimPoolManager:
                             self._idle.put_nowait(cached)
                         self._vram_monitor.invalidate()
                         continue
+                    dirty = (
+                        max(
+                            (
+                                w
+                                for w in live_candidates
+                                if w.episodes > 0
+                                and w.gpu is not None
+                                and w.gpu in free_mib
+                                and free_mib[w.gpu] < self.min_free_vram_mb
+                            ),
+                            key=lambda w: w.episodes,
+                            default=None,
+                        )
+                        if self.environment in {"robolab", "robodojo"}
+                        else None
+                    )
+                    if dirty is not None:
+                        for cand in live_candidates:
+                            if cand is not dirty:
+                                self._idle.put_nowait(cand)
+                        logger.info(
+                            "SimPoolManager(%s) recycling idle worker %d (episodes=%d) on GPU %s to reclaim VRAM (free=%.0f MiB < %.0f MiB)",
+                            self.environment,
+                            dirty.worker_id,
+                            dirty.episodes,
+                            dirty.gpu,
+                            free_mib[dirty.gpu],
+                            self.min_free_vram_mb,
+                        )
+                        asyncio.create_task(self._replace_worker(dirty))
+                        self._vram_monitor.invalidate()
+                        await self._sleep_cancellable(0.5, is_disconnected)
+                        continue
                     idle_gpus = sorted(
                         {w.gpu for w in live_candidates if w.gpu is not None}
                     )
@@ -1025,7 +1219,21 @@ class SimPoolManager:
                     ):
                         open_payload["require_reuse"] = True
                     worker.retained_case = None
-                    result = await worker.rpc(open_payload)
+                    if self.open_rpc_timeout_s > 0.0:
+                        try:
+                            result = await asyncio.wait_for(
+                                worker.rpc(open_payload),
+                                timeout=self.open_rpc_timeout_s,
+                            )
+                        except (TimeoutError, asyncio.TimeoutError) as timeout_exc:
+                            if getattr(worker, "slots_capacity", 1) <= 1:
+                                worker.alive = False
+                            raise RuntimeError(
+                                f"Worker {worker.worker_id} open RPC timed out after "
+                                f"{self.open_rpc_timeout_s:.1f}s on GPU {worker.gpu}"
+                            ) from timeout_exc
+                    else:
+                        result = await worker.rpc(open_payload)
                 finally:
                     self._pending_vram.release(worker.gpu, reserve_token)
                 worker.pending_opens = max(0, worker.pending_opens - 1)
@@ -1157,7 +1365,21 @@ class SimPoolManager:
         if finalize:
             payload["finalize"] = True
         try:
-            result = await worker.rpc(payload)
+            if self.execute_rpc_timeout_s > 0.0:
+                try:
+                    result = await asyncio.wait_for(
+                        worker.rpc(payload),
+                        timeout=self.execute_rpc_timeout_s,
+                    )
+                except (TimeoutError, asyncio.TimeoutError) as timeout_exc:
+                    if getattr(worker, "slots_capacity", 1) <= 1:
+                        worker.alive = False
+                    raise RuntimeError(
+                        f"Worker {worker.worker_id} execute RPC timed out after "
+                        f"{self.execute_rpc_timeout_s:.1f}s on GPU {worker.gpu}"
+                    ) from timeout_exc
+            else:
+                result = await worker.rpc(payload)
             if sid not in self._sessions:
                 raise asyncio.CancelledError("Session closed during execute")
             return result
@@ -1388,6 +1610,7 @@ class SimPoolManager:
                 )
             self._bg_close_tasks.clear()
             await self._drain_workers()
+            await self._stop_isaac_mps_daemons()
             self._check_quarantined_workers()
             logger.info(
                 "SimPoolManager(%s) asleep: 0 GPU workers resident", self.environment
@@ -1409,6 +1632,7 @@ class SimPoolManager:
             if not self._sleeping and len(self._workers) >= self.num_workers:
                 return self.health()
             self._sleeping = False
+            await self._ensure_isaac_host_resources()
             needed = max(0, self.num_workers - len(self._workers))
             if needed:
                 await asyncio.gather(
@@ -1463,6 +1687,7 @@ class SimPoolManager:
         self._bg_close_tasks.clear()
         self._vram_monitor.shutdown()
         await self._drain_workers()
+        await self._stop_isaac_mps_daemons()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -1470,3 +1695,7 @@ class SimPoolManager:
             self._sock_path.unlink(missing_ok=True)
         if not self._quarantined_workers:
             await asyncio.to_thread(shutil.rmtree, self._sock_dir, ignore_errors=True)
+            if self._isaac_workers_dir.exists():
+                await asyncio.to_thread(
+                    shutil.rmtree, self._isaac_workers_dir, ignore_errors=True
+                )

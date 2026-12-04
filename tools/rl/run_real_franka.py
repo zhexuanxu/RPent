@@ -32,13 +32,12 @@ Episode termination on real hardware:
 from __future__ import annotations
 
 import argparse
-import base64
-from dataclasses import replace
 import json
 import queue
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -221,7 +220,9 @@ def _build_hardware_env(cfg: dict[str, Any], *, task: str, dry_run: bool) -> Any
     hw = cfg.get("hardware", {})
     if mode == "single":
         try:
-            from rlinf.envs.real.franka.base import FrankaEnv  # type: ignore[import-not-found]
+            from rlinf.envs.real.franka.base import (
+                FrankaEnv,  # type: ignore[import-not-found]
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "Could not import rlinf.envs.real.franka.base.FrankaEnv. "

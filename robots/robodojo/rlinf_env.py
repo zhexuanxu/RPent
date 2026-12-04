@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import math
 import os
 import sys
 import threading
@@ -29,6 +30,13 @@ from typing import Any
 import numpy as np
 from omegaconf import OmegaConf
 
+from robots.rl.pool.isaac_pear import (
+    PEAR_DENOISER_KIT_FLAGS,
+    PEAR_ISAAC_KIT_FLAGS,
+    configure_cuda_visible_devices,
+    launch_isaac_app,
+    resolve_isaac_cache_root,
+)
 from robots.robodojo.agent_support import (
     _arm_target,
     _gripper_value,
@@ -49,9 +57,8 @@ logger = get_logger(__name__)
 _COMMON_KIT_FLAGS = (
     "--enable isaacsim.replicator.behavior",
     "--enable isaacsim.sensors.camera",
-    "--/renderer/multiGpu/enabled=false",
-    "--/renderer/multiGpu/autoEnable=false",
-    "--/app/livestream/enabled=false",
+    *PEAR_ISAAC_KIT_FLAGS,
+    "--/physics/cudaDevice=0",
     "--/physics/numThreads=2",
     "--/persistent/physics/numThreads=2",
     # RoboDojo uses CPU PhysX with use_fabric=False while IsaacLab's headless
@@ -130,6 +137,160 @@ def _ensure_curobo_configs(assets_path: str) -> None:
                     tmp.unlink()
                 except OSError:
                     pass
+
+
+_CUROBO_IK_SOLVER_CACHE: dict[tuple[str, float, tuple[str, ...]], Any] = {}
+_CUROBO_IK_ONLY_INSTALLED = False
+
+# PEAR MotionController constants (pear/envs/robodojo/controller.py).
+_PEAR_STEP_M = 0.02
+_PEAR_STEP_RAD = math.radians(10.0)
+_PEAR_JOINT_STEP_RAD = 0.3
+_PEAR_POS_TOL_M = 0.003
+_PEAR_ROT_TOL_RAD = 0.02
+_PEAR_GRIP_TOL_M = 0.0025
+_PEAR_GRIP_STILL_M = 3e-4
+_PEAR_GRIP_STILL_STEP_N = 3
+_PEAR_PROGRESS_M = 0.001
+_PEAR_PROGRESS_RAD = 0.005
+_PEAR_STALL_STEP_N = 6
+_PEAR_MAX_ACTION_STEP_N = 100
+_PEAR_MAX_GRIP_STEP_N = 25
+_PEAR_IK_JUMP_RAD = 1.0
+_PEAR_IK_SEED_N = 32
+_PEAR_ELBOW_INDEX = 2
+_PEAR_ELBOW_OFFSET_RAD = math.atan2(0.056, 0.245)
+_PEAR_ELBOW_RANGE_RAD = (-_PEAR_ELBOW_OFFSET_RAD, math.pi - _PEAR_ELBOW_OFFSET_RAD)
+
+
+def _install_ik_only_curobo_patch() -> None:
+    """Patch RoboDojo's ``CuroboPlanner`` to build & cache ONLY ``InverseKinematics``.
+
+    Upstream ``CuroboPlanner.__init__`` constructs and warms up unused ``MotionPlanner(1)``
+    and ``BatchMotionPlanner(BATCH_NUM)`` (~3.5 GiB VRAM + ~20 s per scene). PEAR's
+    waypoint-IK ``MotionController`` needs only ``InverseKinematics`` (32 seeds).
+    """
+    global _CUROBO_IK_ONLY_INSTALLED
+    if _CUROBO_IK_ONLY_INSTALLED:
+        return
+    import yaml
+    from curobo.inverse_kinematics import InverseKinematics
+    from curobo.types import DeviceCfg, ToolPoseCriteria
+    from env.planner_manager import curobo_planner as cp_mod
+
+    def _ik_only_init(
+        self: Any,
+        robot_origin_pose: Any,
+        active_joints_name: Any,
+        all_joints: Any,
+        dt: Any = None,
+        yml_path: str | None = None,
+        table_height: float = 0.74,
+    ) -> None:
+        if yml_path is None:
+            raise ValueError("[Planner.py]: CuroboPlanner yml_path is None!")
+        self.yml_path = yml_path
+        self.dt = dt
+        self.robot_origin_pose = robot_origin_pose
+        self.active_joints_name = list(active_joints_name)
+        self.all_joints = list(all_joints)
+        with open(self.yml_path) as fh:
+            yml_data = yaml.safe_load(fh)
+        self.frame_bias = yml_data["planner"]["frame_bias"]
+        self.robot_cfg, self.scene_model = self._build_robot_and_scene_cfg(
+            yml_data, table_height
+        )
+        cspace_cfg = self.robot_cfg["robot_cfg"]["kinematics"].get("cspace", {})
+        self.cspace_joint_names = list(
+            cspace_cfg.get("joint_names", list(self.active_joints_name))
+        )
+        retract_cfg = cspace_cfg.get("default_joint_position", None)
+        self.cspace_retract_config = (
+            np.zeros(len(self.cspace_joint_names), dtype=np.float32)
+            if retract_cfg is None
+            else np.asarray(retract_cfg, dtype=np.float32).reshape(-1)
+        )
+        self._active_to_cspace_idx = [
+            self.cspace_joint_names.index(j) for j in self.active_joints_name
+        ]
+        self.device_cfg = DeviceCfg()
+        self.use_cuda_graph = True
+        self.use_graph_planner = False
+        self.motion_planner = None
+        self.motion_planner_batch = None
+        self._batch_pad_templates = None
+
+        cache_key = (
+            str(Path(self.yml_path).resolve()),
+            round(float(table_height), 4),
+            tuple(self.active_joints_name),
+        )
+        if cache_key not in _CUROBO_IK_SOLVER_CACHE:
+            _CUROBO_IK_SOLVER_CACHE[cache_key] = InverseKinematics(self._build_ik_cfg())
+        self.ik_solver = _CUROBO_IK_SOLVER_CACHE[cache_key]
+        ik_names = list(self.ik_solver.joint_names)
+        if ik_names != self.cspace_joint_names:
+            new_retract = np.zeros(len(ik_names), dtype=np.float32)
+            for idx, name in enumerate(ik_names):
+                if name in self.cspace_joint_names:
+                    new_retract[idx] = self.cspace_retract_config[
+                        self.cspace_joint_names.index(name)
+                    ]
+            self.cspace_joint_names = ik_names
+            self.cspace_retract_config = new_retract
+            self._active_to_cspace_idx = [
+                ik_names.index(n) for n in self.active_joints_name
+            ]
+        self.tool_frames = list(self.ik_solver.tool_frames)
+        if not self.tool_frames:
+            raise ValueError("No tool_frames found in curobo robot configuration.")
+        self.ee_link = self.tool_frames[0]
+        self._default_tool_pose_criteria = {
+            f: ToolPoseCriteria(device_cfg=self.device_cfg) for f in self.tool_frames
+        }
+
+    cp_mod.CuroboPlanner.__init__ = _ik_only_init
+    cp_mod.CuroboPlanner.destroy = lambda self: None
+    _CUROBO_IK_ONLY_INSTALLED = True
+
+
+def _quat_normalize_wxyz(q: Any) -> np.ndarray:
+    arr = np.asarray(q, dtype=np.float64)
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm == 0.0:
+        raise ValueError("quaternion must be finite and nonzero")
+    arr = arr / norm
+    return -arr if arr[0] < 0 else arr
+
+
+def _quat_to_mat_wxyz(q: Any) -> np.ndarray:
+    w, x, y, z = _quat_normalize_wxyz(q)
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _quat_angle_wxyz(a: Any, b: Any) -> float:
+    dot = abs(float(np.dot(_quat_normalize_wxyz(a), _quat_normalize_wxyz(b))))
+    return 2.0 * math.acos(min(1.0, dot))
+
+
+def _slerp_wxyz(a: Any, b: Any, t: float) -> np.ndarray:
+    qa, qb = _quat_normalize_wxyz(a), _quat_normalize_wxyz(b)
+    dot = float(np.dot(qa, qb))
+    if dot < 0.0:
+        qb, dot = -qb, -dot
+    if dot > 0.9995:
+        return _quat_normalize_wxyz(qa + t * (qb - qa))
+    theta = math.acos(min(1.0, dot))
+    return _quat_normalize_wxyz(
+        (math.sin((1.0 - t) * theta) * qa + math.sin(t * theta) * qb) / math.sin(theta)
+    )
 
 
 def _release_batch_planners(env: Any) -> None:
@@ -263,19 +424,6 @@ def _read_robodojo_progress_score(env: Any, slot_id: int) -> float:
     return float(np.clip(raw / 100.0, 0.0, 1.0))
 
 
-def _slice_scene_state(state: dict[str, Any], env_ids: Any) -> dict[str, Any]:
-    """Recursively slice ``InteractiveScene.get_state()`` tensors along dim 0."""
-    out: dict[str, Any] = {}
-    for key, value in state.items():
-        if isinstance(value, dict):
-            out[key] = _slice_scene_state(value, env_ids)
-        elif hasattr(value, "clone"):
-            out[key] = value[env_ids].clone()
-        else:
-            out[key] = value
-    return out
-
-
 def _isaac_scene(env: Any) -> Any:
     """Return the underlying IsaacLab ``InteractiveScene`` from a RoboDojo ``CollectEnv``."""
     for cand in (
@@ -307,32 +455,6 @@ def _isaac_sim_ctx(env: Any) -> Any:
             if obj is not None and hasattr(obj, "render"):
                 return obj
     return None
-
-
-def _isaac_ep_len_buf(env: Any) -> Any:
-    """Return ``episode_length_buf`` from either ``CollectEnv`` or its wrapped ``DirectRLEnv``."""
-    buf = getattr(env, "episode_length_buf", None)
-    if buf is not None:
-        return buf
-    sim_env = getattr(env, "sim", None)
-    if sim_env is not None:
-        unwrapped = getattr(sim_env, "unwrapped", sim_env)
-        buf = getattr(unwrapped, "episode_length_buf", None)
-        if buf is not None:
-            return buf
-        return getattr(sim_env, "episode_length_buf", None)
-    return None
-
-
-def _scene_device(env: Any, scene: Any) -> Any:
-    """Resolve the torch device used by ``InteractiveScene`` tensors."""
-    dev = getattr(scene, "device", None)
-    if dev is not None:
-        return dev
-    env_origins = getattr(scene, "env_origins", None)
-    if env_origins is not None and hasattr(env_origins, "device"):
-        return env_origins.device
-    return getattr(env, "device", "cuda:0")
 
 
 @contextmanager
@@ -379,14 +501,17 @@ def _policy_action(action: Any) -> dict:
     )
 
 
-def _bind_sorting_demo(scene, eval_seed: int) -> None:
-    """Keep the native imitation demonstration synchronized with robot actions.
+def _bind_sorting_demo(
+    scene, eval_seed: int, *, graceful_unstable: bool = False
+) -> None:
+    """Keep native support-arm demonstrations/opponents synchronized with robot actions.
 
-    Idempotent across warm reuses (guarded by ``_rpent_sorting_bound``) and
-    isolates unstable-demo failures per slot in multi-slot Cohort workers.
+    Covers all RoboDojo ``interact=True`` tasks (``imitate_sorting_sequence``,
+    ``make_kong``, ``play_tic_tac_toe``). Idempotent across warm reuses.
     """
     scene.eval_seed = eval_seed
     scene._rpent_unstable_slots = set()
+    scene._rpent_graceful_unstable = bool(graceful_unstable)
     if getattr(scene, "_rpent_sorting_bound", False):
         return
     native_apply = scene.apply_target
@@ -397,14 +522,15 @@ def _bind_sorting_demo(scene, eval_seed: int) -> None:
         scene._rpent_active_apply_slot = int(env_idx)
 
         def push_with_demo(indices, sequences):
-            for index, sequence in zip(indices, sequences, strict=True):
-                pending = scene.support_arm_action[index]
-                count = min(len(pending), len(sequence))
-                for substep, target in zip(
-                    sequence[:count], pending[:count], strict=True
-                ):
-                    substep.update(target)
-                del pending[:count]
+            if hasattr(scene, "support_arm_action"):
+                for index, sequence in zip(indices, sequences, strict=True):
+                    pending = scene.support_arm_action[index]
+                    count = min(len(pending), len(sequence))
+                    for substep, target in zip(
+                        sequence[:count], pending[:count], strict=True
+                    ):
+                        substep.update(target)
+                    del pending[:count]
             native_push(indices, sequences)
 
         manager.push = push_with_demo
@@ -413,14 +539,24 @@ def _bind_sorting_demo(scene, eval_seed: int) -> None:
         finally:
             manager.push = native_push
             scene._rpent_active_apply_slot = None
-        scene.query_support_arm_traj(env_idx=env_idx)
-        scene.check_support_arm_stable(env_idx=env_idx)
+        if hasattr(scene, "query_support_arm_traj"):
+            scene.query_support_arm_traj(env_idx=env_idx)
+        if hasattr(scene, "check_support_arm_stable"):
+            scene.check_support_arm_stable(env_idx=env_idx)
 
     def reject_unstable_demo(env_idx):
         slot = int(env_idx)
         unstable = getattr(scene, "_rpent_unstable_slots", None)
         if isinstance(unstable, set):
             unstable.add(slot)
+        if hasattr(scene, "unstable_envs") and isinstance(scene.unstable_envs, set):
+            scene.unstable_envs.add(slot)
+        if getattr(scene, "_rpent_graceful_unstable", False):
+            # PEAR semantics: an unstable support-arm outcome ends the episode
+            # cleanly as truncated/unstable rather than crashing the worker.
+            scene.end_flag[slot] = True
+            scene.success[slot] = False
+            return
         active = getattr(scene, "_rpent_active_apply_slot", None)
         if active is None or active == slot:
             raise RuntimeError(
@@ -838,18 +974,18 @@ class RoboDojoAgentEnv:
 
 
 # ---------------------------------------------------------------------------
-# In-process persistent RoboDojo runtime (single-slot & Cohort multi-slot)
+# PEAR single-slot in-process RoboDojo runtime (1 App = 1 slot + CUDA MPS)
 # ---------------------------------------------------------------------------
 
 
 class RoboDojoSlotEnv:
-    """Per-slot RoboDojo host adapter backed by a shared ``RoboDojoEpisodeRuntime``."""
+    """Single-slot RoboDojo adapter backed by ``RoboDojoEpisodeRuntime``."""
 
     def __init__(
         self,
         runtime: RoboDojoEpisodeRuntime,
         *,
-        slot_id: int,
+        slot_id: int = 0,
         meta: dict[str, Any],
         effective_slots: int = 1,
     ) -> None:
@@ -893,12 +1029,13 @@ class RoboDojoSlotEnv:
             status["success"]
             or status["step"] >= status["step_limit"]
             or bool(self._runtime.env.end_flag[self.slot_id])
+            or status.get("env_end_reason") == "unstable"
         ):
             self._episode_ended = True
         return status
 
     def get_motion_state(self) -> dict[str, Any]:
-        return _motion_state(self._runtime.env, env_idx=self.slot_id)
+        return self._runtime.get_slot_motion_state(self.slot_id)
 
     def get_obs(self) -> dict[str, Any]:
         from robots.robodojo.access import public_observation
@@ -911,6 +1048,44 @@ class RoboDojoSlotEnv:
         return _plan_arm_path(
             self._runtime.env, arm, target_pose, env_idx=self.slot_id
         )
+
+    def move_arm_cartesian(
+        self,
+        arm: str,
+        *,
+        goal_tcp_world_xyz: list[float],
+        goal_native_quat: list[float],
+        tool_offset_in_native_m: list[float],
+        expected_step: int | None = None,
+    ) -> dict[str, Any]:
+        receipt = self._runtime.move_slot_arm_cartesian(
+            self.slot_id,
+            arm,
+            goal_tcp_world_xyz=goal_tcp_world_xyz,
+            goal_native_quat=goal_native_quat,
+            tool_offset_in_native_m=tool_offset_in_native_m,
+            expected_step=expected_step,
+        )
+        if receipt.get("terminated") or receipt.get("truncated"):
+            self._episode_ended = True
+        return receipt
+
+    def move_gripper(
+        self,
+        arm: str,
+        opening: float,
+        *,
+        expected_step: int | None = None,
+    ) -> dict[str, Any]:
+        receipt = self._runtime.move_slot_gripper(
+            self.slot_id,
+            arm,
+            opening,
+            expected_step=expected_step,
+        )
+        if receipt.get("terminated") or receipt.get("truncated"):
+            self._episode_ended = True
+        return receipt
 
     def step_joint_trajectory(
         self,
@@ -950,17 +1125,11 @@ class RoboDojoSlotEnv:
         )
 
     def close(self) -> None:
-        # Lifecycle is managed by RoboDojoEpisodeRuntime.close_slot / close.
         return None
 
 
 class RoboDojoEpisodeRuntime:
-    """Persistent in-process Isaac Sim 5.1 / RoboDojo runtime with Cohort packing.
-
-    Eliminates per-episode ``ProcessDaemon`` cold boots (~64 s), Base64 HTTP RPC,
-    and ``RLinf`` PYTHONPATH leakage while supporting ``slots_per_worker`` in {1, 8}
-    (automatically respecting upstream ``*_random`` clutter cap = 5).
-    """
+    """PEAR single-slot Isaac Sim 5.1 / RoboDojo runtime (1 App = 1 slot + CUDA MPS)."""
 
     def __init__(
         self,
@@ -972,6 +1141,8 @@ class RoboDojoEpisodeRuntime:
         render_quality: str | None = None,
         slots_per_worker: int = 1,
     ) -> None:
+        if int(slots_per_worker) > 1:
+            raise ValueError("RoboDojo PEAR runtime requires slots_per_worker == 1")
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("RoboDojo Isaac runtime must start on the main thread")
         self.device = cuda_device
@@ -979,10 +1150,10 @@ class RoboDojoEpisodeRuntime:
         if scratch_dir is not None:
             scratch_dir.mkdir(parents=True, exist_ok=True)
         self._render_quality = _resolve_render_quality(render_quality)
-        self._slots_per_worker = max(1, int(slots_per_worker))
+        self._slots_per_worker = 1
 
         if cuda_device is not None:
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(cuda_device)
+            configure_cuda_visible_devices(cuda_device)
 
         import robodojo_runtime
 
@@ -1003,11 +1174,27 @@ class RoboDojoEpisodeRuntime:
         if str(resolved_source) not in sys.path:
             sys.path.insert(0, str(resolved_source))
 
+        default_mesh_store = str(resolve_isaac_cache_root() / "robodojo_mesh_store")
+        mesh_store = Path(
+            os.environ.get("ROBODOJO_MESH_STORE_DIR", default_mesh_store)
+        )
+        try:
+            mesh_store.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
         # IMPORTANT: Do NOT import curobo before AppLauncher (pip warp shadows omni.warp.core).
         from isaaclab.app import AppLauncher
 
         exp = _find_headless_rendering_kit() or ""
-        kit_parts = list(_COMMON_KIT_FLAGS)
+        kit_parts = [
+            *_COMMON_KIT_FLAGS,
+            *PEAR_DENOISER_KIT_FLAGS,
+            f"--/UJITSO/datastore/localCachePath={mesh_store}",
+        ]
+        portable_root = os.environ.get("RPENT_ISAAC_PORTABLE_ROOT", "").strip()
+        if portable_root:
+            kit_parts.extend(["--portable", "--portable-root", portable_root])
         if self._render_quality == "fast":
             kit_parts.extend(_FAST_KIT_FLAGS)
         if cuda_device is not None:
@@ -1016,29 +1203,24 @@ class RoboDojoEpisodeRuntime:
         if extra_kit:
             kit_parts.append(extra_kit)
 
-        self._app = AppLauncher(
+        self._app = launch_isaac_app(
+            AppLauncher,
             headless=True,
             enable_cameras=True,
-            device="cuda:0",
+            device="cpu",
             experience=exp,
             kit_args=" ".join(kit_parts),
-        ).app
+            wait_denoiser=(self._render_quality != "fast"),
+        )
+        _install_ik_only_curobo_patch()
         self._env: Any = None
         self._scene_key: tuple[Any, ...] | None = None
-        self._scene_num_envs: int = 0
         self._orig_real_map_res: dict[str, list[int]] | None = None
         self._render_dirty: bool = True
         self._scene_failed: bool = False
-        self._session_to_slot: dict[str, int] = {}
-        self._slot_to_session: dict[int, str] = {}
-        self._slot_stepped: set[int] = set()
-        self._cached_init_key: tuple[int, int, bool] | None = None
-        self._cached_init_rel_state: dict[str, Any] | None = None
-        self._cached_slot_init_states: dict[int, dict[str, Any]] = {}
-        self._cached_init_prev_ctrl: dict[str, Any] | None = None
-        self._cached_slot_init_prev_ctrl: dict[int, dict[str, Any]] = {}
-        self._cached_init_reward_state: dict[str, Any] | None = None
-        self._cached_slot_init_reward_states: dict[int, Any] = {}
+        self._diverged: bool = False
+        self._last_finite_motion: dict[str, Any] | None = None
+        self._active_session: str | None = None
 
     @property
     def env(self) -> Any:
@@ -1047,11 +1229,7 @@ class RoboDojoEpisodeRuntime:
         return self._env
 
     def _apply_real_map_resolution(self) -> None:
-        """Override ``CameraManager.REAL_MAP`` resolution before ``create_collect_env()``.
-
-        ``CameraManager`` ignores ``env_cfg.camera`` width/height and computes both
-        TiledCamera dimensions and ``get_camera_intrinsics()`` directly from ``REAL_MAP``.
-        """
+        """Override ``CameraManager.REAL_MAP`` resolution before ``create_collect_env()``."""
         from env.camera_manager import camera_manager as cm
 
         real_map = getattr(cm, "REAL_MAP", None)
@@ -1085,16 +1263,84 @@ class RoboDojoEpisodeRuntime:
             scene.update(dt=0.0)
         self._render_dirty = False
 
-    @staticmethod
-    def _sync_sim_after_reset(env: Any, scene: Any) -> None:
-        """Flush PhysX reset_to/write_data_to_sim updates into IsaacLab tensor views."""
-        sim_ctx = _isaac_sim_ctx(env)
-        if sim_ctx is not None and callable(getattr(sim_ctx, "forward", None)):
-            sim_ctx.forward()
-        if scene is not None and callable(getattr(scene, "update", None)):
-            scene.update(dt=0.0)
+    def _is_slot_unstable(self, slot_id: int = 0) -> bool:
+        if self._diverged:
+            return True
+        env = self._env
+        if env is None:
+            return False
+        unstable_slots = getattr(env, "_rpent_unstable_slots", None)
+        native_unstable = getattr(env, "unstable_envs", None)
+        return (
+            isinstance(unstable_slots, set) and slot_id in unstable_slots
+        ) or (isinstance(native_unstable, set) and slot_id in native_unstable)
 
-    def _reset_scene_all(
+    def _mark_diverged(self, slot_id: int = 0) -> None:
+        """Mark the episode unstable/truncated and flag the worker for recycle on close."""
+        self._diverged = True
+        self._scene_failed = True
+        env = self._env
+        if env is None:
+            return
+        unstable = getattr(env, "_rpent_unstable_slots", None)
+        if isinstance(unstable, set):
+            unstable.add(slot_id)
+        native_unstable = getattr(env, "unstable_envs", None)
+        if isinstance(native_unstable, set):
+            native_unstable.add(slot_id)
+        try:
+            env.end_flag[slot_id] = True
+            env.success[slot_id] = False
+        except Exception:
+            pass
+
+    def get_slot_motion_state(self, slot_id: int = 0) -> dict[str, Any]:
+        """Return measured robot state, falling back to cached finite state on PhysX divergence."""
+        if self._is_slot_unstable(slot_id):
+            self._scene_failed = True
+            if self._last_finite_motion is not None:
+                return deepcopy(self._last_finite_motion)
+        try:
+            state = _motion_state(self.env, env_idx=slot_id)
+        except (ValueError, RuntimeError):
+            self._mark_diverged(slot_id)
+            if self._last_finite_motion is not None:
+                return deepcopy(self._last_finite_motion)
+            raise
+        self._last_finite_motion = deepcopy(state)
+        return state
+
+    def get_slot_status(self, slot_id: int = 0) -> dict[str, Any]:
+        """Evaluate single-slot success & normalized progress score."""
+        env = self.env
+        if self._is_slot_unstable(slot_id):
+            self._scene_failed = True
+            return {
+                "step": int(env.take_action_cnt[slot_id]),
+                "step_limit": int(env.step_lim),
+                "success": False,
+                "score": _read_robodojo_progress_score(env, slot_id),
+                "env_end_reason": "unstable",
+            }
+        try:
+            success = bool(env.is_success(env_idx=slot_id))
+        except Exception:
+            self._mark_diverged(slot_id)
+            return {
+                "step": int(env.take_action_cnt[slot_id]),
+                "step_limit": int(env.step_lim),
+                "success": False,
+                "score": _read_robodojo_progress_score(env, slot_id),
+                "env_end_reason": "unstable",
+            }
+        return {
+            "step": int(env.take_action_cnt[slot_id]),
+            "step_limit": int(env.step_lim),
+            "success": success,
+            "score": _read_robodojo_progress_score(env, slot_id),
+        }
+
+    def _reset_scene(
         self,
         *,
         task_name: str,
@@ -1104,110 +1350,444 @@ class RoboDojoEpisodeRuntime:
         random_mode: bool,
         initial: bool = False,
     ) -> None:
-        import torch
         from robodojo_runtime.bridge import _random_reset, _standard_reset
 
         env = self._env
+        self._diverged = False
+        self._last_finite_motion = None
         env.step_lim = int(max_episode_steps)
         seed_manager = env.seed_manager
         seed_manager.config["seed"] = int(seed)
         seed_manager.init_eval()
-        if task_name == "imitate_sorting_sequence":
-            _bind_sorting_demo(env, seed_manager.eval_seed)
+        if getattr(env, "interact", False) or task_name == "imitate_sorting_sequence":
+            _bind_sorting_demo(env, seed_manager.eval_seed, graceful_unstable=True)
 
         with _suppress_sim_render(env, enabled=not initial):
             if random_mode:
                 _random_reset(env)
             else:
-                _standard_reset(env, [int(layout)] * self._scene_num_envs)
+                _standard_reset(env, [int(layout)])
+        if getattr(env, "interact", False) and hasattr(env, "query_support_arm_traj"):
+            env.query_support_arm_traj(env_idx=0)
         env.step_lim = int(max_episode_steps)
-
-        # Fetch InteractiveScene AFTER reset() because BaseEnv lazily launches sim on first reset.
-        scene = _isaac_scene(env)
-        self._slot_stepped.clear()
-        self._cached_init_key = (int(layout), int(seed), bool(random_mode))
-        dev = _scene_device(env, scene)
-        full_rel_state = scene.get_state(is_relative=True)
-        slot0 = torch.tensor([0], dtype=torch.long, device=dev)
-        self._cached_init_rel_state = _slice_scene_state(full_rel_state, slot0)
-        self._cached_slot_init_states = {
-            i: _slice_scene_state(
-                full_rel_state, torch.tensor([i], dtype=torch.long, device=dev)
-            )
-            for i in range(self._scene_num_envs)
-        }
-        self._cached_init_prev_ctrl = deepcopy(
-            env.robot_manager.control_manager.prev_control[0]
-        )
-        self._cached_slot_init_prev_ctrl = {
-            i: deepcopy(env.robot_manager.control_manager.prev_control[i])
-            for i in range(self._scene_num_envs)
-        }
-        init_rm_snaps = _snapshot_reward_manager_slots(
-            env, list(range(self._scene_num_envs))
-        )
-        self._cached_init_reward_state = init_rm_snaps.get(0)
-        self._cached_slot_init_reward_states = dict(init_rm_snaps)
+        self._last_finite_motion = deepcopy(_motion_state(env, env_idx=0))
         self._render_dirty = True
 
-    def get_slot_status(self, slot_id: int) -> dict[str, Any]:
-        """Evaluate ``slot_id`` success & normalized progress score without mutating idle slots."""
+    def _solve_pear_ik_step(
+        self,
+        env: Any,
+        robot: Any,
+        link_world_pose: list[float],
+        current_joints: np.ndarray,
+        *,
+        slot_id: int = 0,
+    ) -> list[float] | None:
+        """PEAR 32-seed IK solver with 2pi turn unwrapping, X5 elbow filter, and step clamp."""
+        from utils.transformer import calculate_target_pose
+
+        manager = env.robot_manager
+        planner = manager.ik_solver[robot.robot_name]
+        rel_pose = np.asarray(link_world_pose, dtype=np.float64).copy()
+        origin = manager.scene.env_origins[slot_id]
+        if hasattr(origin, "detach"):
+            origin = origin.detach().cpu().numpy()
+        rel_pose[:3] -= np.asarray(origin, dtype=np.float64)
+
+        target = calculate_target_pose(
+            list(robot.entity_origin_pose),
+            planner.robot_origin_pose,
+            rel_pose.tolist(),
+        )
+        position, quaternion = planner._trans_from_world_to_base(
+            np.asarray(planner.robot_origin_pose, dtype=np.float32),
+            np.asarray(target, dtype=np.float32),
+        )
+        position = position + np.asarray(planner.frame_bias, dtype=np.float32)
+
+        result = planner.ik_solver.solve_pose(
+            goal_tool_poses=planner._build_goal_pose(position, quaternion),
+            current_state=planner._build_joint_state(current_joints),
+            return_seeds=_PEAR_IK_SEED_N,
+        )
+        if result.success is None:
+            return None
+
+        names = list(result.js_solution.joint_names)
+        positions = (
+            result.js_solution.position.detach().cpu().numpy().reshape(-1, len(names))
+        )
+        joint_indices = [names.index(name) for name in planner.active_joints_name]
+        succ_mask = result.success.detach().cpu().numpy().reshape(-1)
+
+        articulation = manager.robot_key[manager.robot_list.index(robot)]
+        limits = articulation.data.joint_pos_limits[slot_id, robot.arm_joint_indices]
+        if hasattr(limits, "detach"):
+            limits = limits.detach().cpu().numpy()
+        limits = np.asarray(limits, dtype=np.float64)
+
+        is_arx_x5 = (
+            self._scene_key is not None
+            and self._scene_key[1] == "arx_x5"
+            and len(robot.arm_joint_indices) == 6
+        )
+        elbow_lo, elbow_hi = _PEAR_ELBOW_RANGE_RAD
+
+        for seed_idx in np.flatnonzero(succ_mask):
+            joints = np.asarray(positions[seed_idx, joint_indices], dtype=np.float64)
+            joints = joints - 2.0 * np.pi * np.round(
+                (joints - current_joints) / (2.0 * np.pi)
+            )
+            if is_arx_x5 and not (elbow_lo <= joints[_PEAR_ELBOW_INDEX] <= elbow_hi):
+                continue
+            jump = float(np.max(np.abs(joints - current_joints)))
+            if jump > _PEAR_IK_JUMP_RAD:
+                continue
+            if jump > _PEAR_JOINT_STEP_RAD:
+                joints = current_joints + (joints - current_joints) * (
+                    _PEAR_JOINT_STEP_RAD / jump
+                )
+            if np.any(joints < limits[:, 0] - 1e-4) or np.any(
+                joints > limits[:, 1] + 1e-4
+            ):
+                continue
+            joints = np.clip(joints, limits[:, 0], limits[:, 1])
+            return joints.astype(np.float32).tolist()
+        return None
+
+    def move_slot_arm_cartesian(
+        self,
+        slot_id: int,
+        arm: str,
+        *,
+        goal_tcp_world_xyz: list[float],
+        goal_native_quat: list[float],
+        tool_offset_in_native_m: list[float],
+        expected_step: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute PEAR's closed-loop waypoint-IK arm controller with contact stall stop."""
+        from robodojo_runtime.bridge import _control_info_from_action
+
         env = self.env
-        idle_ids = [i for i in range(self._scene_num_envs) if i != slot_id]
-        saved_rm = _snapshot_reward_manager_slots(env, idle_ids) if idle_ids else {}
-        try:
-            success = bool(env.is_success(env_idx=slot_id))
-            score = _read_robodojo_progress_score(env, slot_id)
-        finally:
-            if saved_rm:
-                _restore_reward_manager_slots(env, saved_rm)
-        return {
-            "step": int(env.take_action_cnt[slot_id]),
-            "step_limit": int(env.step_lim),
-            "success": success,
-            "score": score,
-        }
+        before = int(env.take_action_cnt[slot_id])
 
-    def _restore_slot_initial(self, slot_id: int) -> None:
-        """Restore ``slot_id`` to the cached initial state without touching other slots."""
-        import torch
-
-        env = self._env
-        scene = _isaac_scene(env)
-        slot_state = self._cached_slot_init_states.get(
-            slot_id, self._cached_init_rel_state
-        )
-        if slot_state is None:
-            raise RuntimeError("Cached RoboDojo initial state unavailable")
-        slot_tensor = torch.tensor(
-            [slot_id], dtype=torch.long, device=_scene_device(env, scene)
-        )
-        scene.reset_to(slot_state, env_ids=slot_tensor, is_relative=True)
-        scene.write_data_to_sim()
-        self._sync_sim_after_reset(env, scene)
-        prev_ctrl = self._cached_slot_init_prev_ctrl.get(
-            slot_id, self._cached_init_prev_ctrl
-        )
-        if prev_ctrl is not None:
-            env.robot_manager.control_manager.prev_control[slot_id] = deepcopy(
-                prev_ctrl
+        def _make_receipt(
+            outcome: str,
+            rejection: str | None = None,
+            motion: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            status = self.get_slot_status(slot_id)
+            terminated = bool(status["success"])
+            truncated = (not terminated) and (
+                status["step"] >= status["step_limit"]
+                or bool(env.end_flag[slot_id])
+                or status.get("env_end_reason") == "unstable"
             )
-        rm_state = self._cached_slot_init_reward_states.get(
-            slot_id, self._cached_init_reward_state
+            out: dict[str, Any] = {
+                "step_before": before,
+                "step_after": status["step"],
+                "executed_actions": status["step"] - before,
+                "episode_status": status,
+                "terminated": terminated,
+                "truncated": truncated,
+                "outcome": outcome,
+                "motion_state": (
+                    motion
+                    if motion is not None
+                    else self.get_slot_motion_state(slot_id)
+                ),
+            }
+            if rejection is not None:
+                out["rejection"] = rejection
+            return out
+
+        if expected_step is not None and (
+            type(expected_step) is not int or expected_step != before
+        ):
+            return _make_receipt(
+                "rejected", "native action counter differs from expected_step"
+            )
+
+        robot = _motion_robot(env, arm)
+        goal_tcp = np.asarray(goal_tcp_world_xyz, dtype=np.float64)
+        goal_quat = _quat_normalize_wxyz(goal_native_quat)
+        offset_m = np.asarray(tool_offset_in_native_m, dtype=np.float64)
+
+        last_motion = self.get_slot_motion_state(slot_id)
+        pre_status = self.get_slot_status(slot_id)
+        if (
+            pre_status["success"]
+            or pre_status["step"] >= pre_status["step_limit"]
+            or bool(env.end_flag[slot_id])
+            or pre_status.get("env_end_reason") == "unstable"
+        ):
+            return _make_receipt("done", motion=last_motion)
+
+        manager = env.robot_manager
+        action = dict(last_motion["targets"])
+
+        def _measured_tcp_pose() -> tuple[np.ndarray, np.ndarray]:
+            link = np.asarray(
+                manager.get_real_endpose(robot, [slot_id], is_relative=False)[slot_id],
+                dtype=np.float64,
+            )
+            if not np.isfinite(link).all():
+                raise ValueError("non-finite endpose")
+            lquat = _quat_normalize_wxyz(link[3:])
+            tcp = link[:3] + _quat_to_mat_wxyz(lquat) @ offset_m
+            return tcp, lquat
+
+        try:
+            start_tcp, start_quat = _measured_tcp_pose()
+        except (ValueError, RuntimeError):
+            self._mark_diverged(slot_id)
+            return _make_receipt("done", motion=last_motion)
+
+        wp_tcp, wp_quat = start_tcp.copy(), start_quat.copy()
+        dist_m = float(np.linalg.norm(goal_tcp - start_tcp))
+        ang_rad = _quat_angle_wxyz(start_quat, goal_quat)
+        waypoint_n = max(
+            1,
+            math.ceil(max(dist_m / _PEAR_STEP_M, ang_rad / _PEAR_STEP_RAD) - 1e-9),
         )
-        if rm_state is not None:
-            _restore_reward_manager_slots(env, {slot_id: rm_state})
-        env.take_action_cnt[slot_id] = 0
-        env.end_flag[slot_id] = False
-        env.success[slot_id] = True
-        ep_len = _isaac_ep_len_buf(env)
-        if ep_len is not None:
-            ep_len[slot_id] = 0
-        unstable = getattr(env, "_rpent_unstable_slots", None)
-        if isinstance(unstable, set):
-            unstable.discard(slot_id)
-        self._slot_stepped.discard(slot_id)
-        self._render_dirty = True
+        wp_idx = 0
+        least_dist, least_ang = math.inf, math.inf
+        stall_steps = 0
+        outcome = "stopped"
+
+        try:
+            with _suppress_sim_render(env, enabled=True):
+                for _ in range(_PEAR_MAX_ACTION_STEP_N):
+                    cur_step = int(env.take_action_cnt[slot_id])
+                    if cur_step >= int(env.step_lim) or bool(env.end_flag[slot_id]):
+                        outcome = "done"
+                        break
+                    try:
+                        cur_tcp, cur_quat = _measured_tcp_pose()
+                        current_joints = np.asarray(
+                            manager.get_joint(robot, [slot_id])[slot_id],
+                            dtype=np.float64,
+                        )
+                        if not np.isfinite(current_joints).all():
+                            raise ValueError("non-finite arm joints")
+                    except (ValueError, RuntimeError):
+                        self._mark_diverged(slot_id)
+                        outcome = "done"
+                        break
+
+                    wp_dist = float(np.linalg.norm(wp_tcp - cur_tcp))
+                    wp_ang = _quat_angle_wxyz(cur_quat, wp_quat)
+                    if (
+                        wp_idx < waypoint_n
+                        and wp_dist <= _PEAR_STEP_M
+                        and wp_ang <= _PEAR_STEP_RAD
+                    ):
+                        wp_idx += 1
+                        frac = wp_idx / waypoint_n
+                        wp_tcp = start_tcp + frac * (goal_tcp - start_tcp)
+                        wp_quat = _slerp_wxyz(start_quat, goal_quat, frac)
+
+                    wp_link_xyz = wp_tcp - _quat_to_mat_wxyz(wp_quat) @ offset_m
+                    solved_q = self._solve_pear_ik_step(
+                        env,
+                        robot,
+                        [*wp_link_xyz.tolist(), *wp_quat.tolist()],
+                        current_joints,
+                        slot_id=slot_id,
+                    )
+                    if solved_q is not None:
+                        action[f"{arm}_arm_joint_state"] = solved_q
+
+                    flat_action = _policy_action(action)
+                    control = _control_info_from_action(
+                        env, flat_action, _infer_action_type(flat_action)
+                    )
+                    env.take_action_cnt[slot_id] += 1
+                    env.apply_target(control, slot_id)
+
+                    try:
+                        last_motion = _motion_state(env, env_idx=slot_id)
+                        self._last_finite_motion = deepcopy(last_motion)
+                        meas_tcp, meas_quat = _measured_tcp_pose()
+                    except Exception:
+                        self._mark_diverged(slot_id)
+                        outcome = "done"
+                        break
+
+                    if (
+                        self._is_slot_unstable(slot_id)
+                        or bool(env.end_flag[slot_id])
+                        or bool(env.is_success(env_idx=slot_id))
+                    ):
+                        outcome = "done"
+                        break
+
+                    goal_dist = float(np.linalg.norm(goal_tcp - meas_tcp))
+                    goal_ang = _quat_angle_wxyz(meas_quat, goal_quat)
+                    if goal_dist <= _PEAR_POS_TOL_M and goal_ang <= _PEAR_ROT_TOL_RAD:
+                        outcome = "reached"
+                        break
+                    if (
+                        goal_dist < least_dist - _PEAR_PROGRESS_M
+                        or goal_ang < least_ang - _PEAR_PROGRESS_RAD
+                    ):
+                        stall_steps = 0
+                    else:
+                        stall_steps += 1
+                        if stall_steps >= _PEAR_STALL_STEP_N:
+                            held_q = np.asarray(
+                                manager.get_joint(robot, [slot_id])[slot_id],
+                                dtype=np.float32,
+                            )
+                            if np.isfinite(held_q).all():
+                                action[f"{arm}_arm_joint_state"] = held_q.tolist()
+                            outcome = "stopped"
+                            break
+                    least_dist = min(least_dist, goal_dist)
+                    least_ang = min(least_ang, goal_ang)
+        finally:
+            self._render_dirty = True
+
+        return _make_receipt(outcome, motion=last_motion)
+
+    def move_slot_gripper(
+        self,
+        slot_id: int,
+        arm: str,
+        opening: float,
+        *,
+        expected_step: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute PEAR's gripper controller with finger-still grasp detection."""
+        from robodojo_runtime.bridge import _control_info_from_action
+
+        env = self.env
+        before = int(env.take_action_cnt[slot_id])
+        opening_val = _gripper_value(opening)
+
+        def _make_receipt(
+            outcome: str,
+            rejection: str | None = None,
+            motion: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            status = self.get_slot_status(slot_id)
+            terminated = bool(status["success"])
+            truncated = (not terminated) and (
+                status["step"] >= status["step_limit"]
+                or bool(env.end_flag[slot_id])
+                or status.get("env_end_reason") == "unstable"
+            )
+            out: dict[str, Any] = {
+                "step_before": before,
+                "step_after": status["step"],
+                "executed_actions": status["step"] - before,
+                "episode_status": status,
+                "terminated": terminated,
+                "truncated": truncated,
+                "outcome": outcome,
+                "motion_state": (
+                    motion
+                    if motion is not None
+                    else self.get_slot_motion_state(slot_id)
+                ),
+            }
+            if rejection is not None:
+                out["rejection"] = rejection
+            return out
+
+        if expected_step is not None and (
+            type(expected_step) is not int or expected_step != before
+        ):
+            return _make_receipt(
+                "rejected", "native action counter differs from expected_step"
+            )
+
+        robot = _motion_robot(env, arm)
+        last_motion = self.get_slot_motion_state(slot_id)
+        current_norm = float(np.clip(last_motion[f"{arm}_gripper"], 0.0, 1.0))
+        if abs(current_norm - opening_val) <= 0.02:
+            return _make_receipt("reached", motion=last_motion)
+
+        pre_status = self.get_slot_status(slot_id)
+        if (
+            pre_status["success"]
+            or pre_status["step"] >= pre_status["step_limit"]
+            or bool(env.end_flag[slot_id])
+            or pre_status.get("env_end_reason") == "unstable"
+        ):
+            return _make_receipt("done", motion=last_motion)
+
+        manager = env.robot_manager
+        action = dict(last_motion["targets"])
+        action[f"{arm}_ee_joint_state"] = [opening_val]
+        lo, hi = robot.gripper_scale
+        target_finger = (
+            lo + opening_val * (hi - lo)
+            if robot.gripper_move["sign"] == 1
+            else hi - opening_val * (hi - lo)
+        )
+        prev_fingers = np.asarray(
+            manager.get_end_effector_real_val(robot, [slot_id])[slot_id],
+            dtype=np.float64,
+        )
+        if not np.isfinite(prev_fingers).all():
+            self._mark_diverged(slot_id)
+            return _make_receipt("done", motion=last_motion)
+
+        still_steps = 0
+        outcome = "stopped"
+
+        try:
+            with _suppress_sim_render(env, enabled=True):
+                for _ in range(_PEAR_MAX_GRIP_STEP_N):
+                    cur_step = int(env.take_action_cnt[slot_id])
+                    if cur_step >= int(env.step_lim) or bool(env.end_flag[slot_id]):
+                        outcome = "done"
+                        break
+                    flat_action = _policy_action(action)
+                    control = _control_info_from_action(
+                        env, flat_action, _infer_action_type(flat_action)
+                    )
+                    env.take_action_cnt[slot_id] += 1
+                    env.apply_target(control, slot_id)
+
+                    try:
+                        last_motion = _motion_state(env, env_idx=slot_id)
+                        self._last_finite_motion = deepcopy(last_motion)
+                        meas_fingers = np.asarray(
+                            manager.get_end_effector_real_val(robot, [slot_id])[slot_id],
+                            dtype=np.float64,
+                        )
+                        if not np.isfinite(meas_fingers).all():
+                            raise ValueError("non-finite finger state")
+                    except Exception:
+                        self._mark_diverged(slot_id)
+                        outcome = "done"
+                        break
+
+                    if (
+                        self._is_slot_unstable(slot_id)
+                        or bool(env.end_flag[slot_id])
+                        or bool(env.is_success(env_idx=slot_id))
+                    ):
+                        outcome = "done"
+                        break
+
+                    is_still = (
+                        float(np.max(np.abs(meas_fingers - prev_fingers)))
+                        < _PEAR_GRIP_STILL_M
+                    )
+                    still_steps = still_steps + 1 if is_still else 0
+                    prev_fingers = meas_fingers
+                    if abs(float(meas_fingers[0]) - target_finger) <= _PEAR_GRIP_TOL_M:
+                        outcome = "reached"
+                        break
+                    if still_steps >= _PEAR_GRIP_STILL_STEP_N:
+                        outcome = "stopped"
+                        break
+        finally:
+            self._render_dirty = True
+
+        return _make_receipt(outcome, motion=last_motion)
 
     def step_slot_trajectory(
         self,
@@ -1218,21 +1798,19 @@ class RoboDojoEpisodeRuntime:
         expected_step: int | None = None,
         render: bool = False,
     ) -> dict[str, Any]:
-        """Step ``slot_id`` across ``updates`` while freezing all idle Cohort slots."""
-        import torch
+        """Step single-slot joint/gripper waypoints."""
         from robodojo_runtime.bridge import _control_info_from_action
 
         env = self.env
         before = int(env.take_action_cnt[slot_id])
 
-        def _make_status() -> dict[str, Any]:
-            return self.get_slot_status(slot_id)
-
         def _make_receipt(rejection: str | None = None) -> dict[str, Any]:
-            status = _make_status()
+            status = self.get_slot_status(slot_id)
             terminated = bool(status["success"])
             truncated = (not terminated) and (
-                status["step"] >= status["step_limit"] or bool(env.end_flag[slot_id])
+                status["step"] >= status["step_limit"]
+                or bool(env.end_flag[slot_id])
+                or status.get("env_end_reason") == "unstable"
             )
             out: dict[str, Any] = {
                 "step_before": before,
@@ -1241,7 +1819,7 @@ class RoboDojoEpisodeRuntime:
                 "episode_status": status,
                 "terminated": terminated,
                 "truncated": truncated,
-                "motion_state": _motion_state(env, env_idx=slot_id),
+                "motion_state": self.get_slot_motion_state(slot_id),
             }
             if rejection is not None:
                 out["rejection"] = rejection
@@ -1281,49 +1859,17 @@ class RoboDojoEpisodeRuntime:
                 raise
             return _make_receipt(str(exc))
 
-        pre_status = _make_status()
+        pre_status = self.get_slot_status(slot_id)
         if (
             not validated
             or pre_status["success"]
             or pre_status["step"] >= pre_status["step_limit"]
             or bool(env.end_flag[slot_id])
+            or pre_status.get("env_end_reason") == "unstable"
         ):
             return _make_receipt()
 
-        action = _motion_state(env, env_idx=slot_id)["targets"]
-        num_envs = self._scene_num_envs
-        scene = _isaac_scene(env)
-        idle_ids = [i for i in range(num_envs) if i != slot_id]
-        idle_tensor = (
-            torch.tensor(idle_ids, dtype=torch.long, device=_scene_device(env, scene))
-            if idle_ids
-            else None
-        )
-
-        saved_scene = None
-        saved_ep_len = None
-        saved_prev_ctrl = None
-        saved_cnt = None
-        saved_end = None
-        saved_succ = None
-        saved_rm = None
-        if idle_tensor is not None:
-            saved_scene = _slice_scene_state(
-                scene.get_state(is_relative=False), idle_tensor
-            )
-            ep_len = _isaac_ep_len_buf(env)
-            if ep_len is not None:
-                saved_ep_len = ep_len[idle_tensor].clone()
-            ctrl_mgr = env.robot_manager.control_manager
-            saved_prev_ctrl = {
-                i: deepcopy(ctrl_mgr.prev_control[i]) for i in idle_ids
-            }
-            saved_cnt = {i: env.take_action_cnt[i] for i in idle_ids}
-            saved_end = {i: env.end_flag[i] for i in idle_ids}
-            saved_succ = {i: env.success[i] for i in idle_ids}
-            saved_rm = _snapshot_reward_manager_slots(env, idle_ids)
-
-        self._slot_stepped.add(slot_id)
+        action = dict(self.get_slot_motion_state(slot_id)["targets"])
         try:
             with _suppress_sim_render(env, enabled=True):
                 n_updates = len(validated)
@@ -1336,39 +1882,23 @@ class RoboDojoEpisodeRuntime:
                     if g is not None:
                         action[f"{arm}_ee_joint_state"] = [g]
                     flat_action = _policy_action(action)
-                    action_type = _infer_action_type(flat_action)
-                    control = _control_info_from_action(env, flat_action, action_type)
+                    control = _control_info_from_action(
+                        env, flat_action, _infer_action_type(flat_action)
+                    )
                     env.take_action_cnt[slot_id] += 1
                     env.apply_target(control, slot_id)
+                    try:
+                        self._last_finite_motion = deepcopy(
+                            _motion_state(env, env_idx=slot_id)
+                        )
+                    except Exception:
+                        self._mark_diverged(slot_id)
+                        break
                     if (
                         (idx + 1) % 5 == 0 or idx == n_updates - 1
                     ) and bool(env.is_success(env_idx=slot_id)):
                         break
         finally:
-            if idle_tensor is not None and saved_scene is not None:
-                scene.reset_to(
-                    saved_scene, env_ids=idle_tensor, is_relative=False
-                )
-                scene.write_data_to_sim()
-                self._sync_sim_after_reset(env, scene)
-                ep_len = _isaac_ep_len_buf(env)
-                if ep_len is not None and saved_ep_len is not None:
-                    ep_len[idle_tensor] = saved_ep_len
-                ctrl_mgr = env.robot_manager.control_manager
-                if saved_prev_ctrl is not None:
-                    for i, prev in saved_prev_ctrl.items():
-                        ctrl_mgr.prev_control[i] = prev
-                if saved_cnt is not None:
-                    for i, cnt in saved_cnt.items():
-                        env.take_action_cnt[i] = cnt
-                if saved_end is not None:
-                    for i, flag in saved_end.items():
-                        env.end_flag[i] = flag
-                if saved_succ is not None:
-                    for i, succ in saved_succ.items():
-                        env.success[i] = succ
-                if saved_rm:
-                    _restore_reward_manager_slots(env, saved_rm)
             self._render_dirty = True
 
         return _make_receipt()
@@ -1384,92 +1914,46 @@ class RoboDojoEpisodeRuntime:
         random_mode: bool = False,
         session_id: str | None = None,
     ) -> RoboDojoSlotEnv:
-        """Open (or warm-reuse / Cohort-allocate) a seeded RoboDojo episode."""
+        """Open a single-slot seeded RoboDojo episode."""
         if self._scene_failed:
             raise RuntimeError(
                 "RoboDojo scene initialization failed; restart the worker"
             )
-        requested_envs = self._slots_per_worker if session_id is not None else 1
         os.environ["ROBODOJO_STEP_LIM"] = str(int(max_episode_steps))
         scene_key = (
             str(task_name),
             str(env_cfg_type),
             bool(random_mode),
-            int(requested_envs),
             self._render_quality,
         )
+        meta = {
+            "action_protocol_version": 1,
+            "task": task_name,
+            "layout": int(layout),
+            "seed": int(seed),
+            "env_cfg_type": env_cfg_type,
+            "device_id": int(self.device) if self.device is not None else 0,
+            "num_envs": 1,
+            "slot_id": 0,
+            "max_episode_steps": int(max_episode_steps),
+            "random": bool(random_mode),
+            "episode_protocol": True,
+            "mode": "eval-fair",
+        }
 
-        # Warm reuse / Cohort allocation when task scene matches!
         if self._env is not None and self._scene_key == scene_key:
-            sid = session_id or "__default__"
-            if sid in self._session_to_slot:
-                self.close_slot(sid)
-            free_slots = [
-                i for i in range(self._scene_num_envs) if i not in self._slot_to_session
-            ]
-            if not free_slots:
-                raise RuntimeError(
-                    f"RoboDojo Cohort worker full ({self._scene_num_envs} active slots)"
-                )
-            slot_id = free_slots[0]
-            init_key = (int(layout), int(seed), bool(random_mode))
-            if (
-                self._cached_init_key == init_key
-                and (
-                    slot_id in self._cached_slot_init_states
-                    or self._cached_init_rel_state is not None
-                )
-            ):
-                if slot_id in self._slot_stepped:
-                    self._restore_slot_initial(slot_id)
-                else:
-                    self._env.take_action_cnt[slot_id] = 0
-                    self._env.end_flag[slot_id] = False
-                    self._env.success[slot_id] = True
-                    self._render_dirty = True
-            elif not self._slot_to_session:
-                self._reset_scene_all(
-                    task_name=task_name,
-                    layout=int(layout),
-                    seed=int(seed),
-                    max_episode_steps=int(max_episode_steps),
-                    random_mode=bool(random_mode),
-                )
-            else:
-                raise RuntimeError(
-                    "RoboDojo Cohort worker cannot mix different layouts concurrently "
-                    f"(active={self._cached_init_key}, requested={init_key})"
-                )
-            self._env.step_lim = int(max_episode_steps)
-            self._session_to_slot[sid] = slot_id
-            self._slot_to_session[slot_id] = sid
-            return RoboDojoSlotEnv(
-                self,
-                slot_id=slot_id,
-                effective_slots=self._scene_num_envs,
-                meta={
-                    "action_protocol_version": 1,
-                    "task": task_name,
-                    "layout": int(layout),
-                    "seed": int(seed),
-                    "env_cfg_type": env_cfg_type,
-                    "device_id": int(self.device) if self.device is not None else 0,
-                    "num_envs": self._scene_num_envs,
-                    "slot_id": slot_id,
-                    "max_episode_steps": int(max_episode_steps),
-                    "random": bool(random_mode),
-                    "episode_protocol": True,
-                    "mode": "eval-fair",
-                },
+            self._reset_scene(
+                task_name=task_name,
+                layout=int(layout),
+                seed=int(seed),
+                max_episode_steps=int(max_episode_steps),
+                random_mode=bool(random_mode),
             )
+            self.flush_render_if_dirty()
+            self._active_session = session_id or "__default__"
+            return RoboDojoSlotEnv(self, slot_id=0, effective_slots=1, meta=meta)
 
-        if self._slot_to_session:
-            raise RuntimeError(
-                f"Cannot switch RoboDojo scene to {task_name!r} while "
-                f"{len(self._slot_to_session)} Cohort slots remain open"
-            )
         self._release_scene()
-
         try:
             from robodojo_runtime.bridge import _build_env_cfg
             from src.collect_client.collect_env import create_collect_env
@@ -1481,7 +1965,7 @@ class RoboDojoEpisodeRuntime:
             cfg_args = argparse.Namespace(
                 task=str(task_name),
                 env_cfg_type=str(env_cfg_type),
-                num_envs=int(requested_envs),
+                num_envs=1,
                 cuda_device=0,
                 save_dir=save_dir,
             )
@@ -1497,8 +1981,7 @@ class RoboDojoEpisodeRuntime:
             _release_batch_planners(env)
             self._env = env
             self._scene_key = scene_key
-            self._scene_num_envs = int(env.num_envs)
-            self._reset_scene_all(
+            self._reset_scene(
                 task_name=task_name,
                 layout=int(layout),
                 seed=int(seed),
@@ -1507,29 +1990,8 @@ class RoboDojoEpisodeRuntime:
                 initial=True,
             )
             self.flush_render_if_dirty()
-
-            sid = session_id or "__default__"
-            self._session_to_slot[sid] = 0
-            self._slot_to_session[0] = sid
-            return RoboDojoSlotEnv(
-                self,
-                slot_id=0,
-                effective_slots=self._scene_num_envs,
-                meta={
-                    "action_protocol_version": 1,
-                    "task": task_name,
-                    "layout": int(layout),
-                    "seed": int(seed),
-                    "env_cfg_type": env_cfg_type,
-                    "device_id": int(self.device) if self.device is not None else 0,
-                    "num_envs": self._scene_num_envs,
-                    "slot_id": 0,
-                    "max_episode_steps": int(max_episode_steps),
-                    "random": bool(random_mode),
-                    "episode_protocol": True,
-                    "mode": "eval-fair",
-                },
-            )
+            self._active_session = session_id or "__default__"
+            return RoboDojoSlotEnv(self, slot_id=0, effective_slots=1, meta=meta)
         except BaseException:
             self._scene_failed = True
             try:
@@ -1541,19 +2003,13 @@ class RoboDojoEpisodeRuntime:
     def _release_scene(self) -> None:
         env, self._env = self._env, None
         self._scene_key = None
-        self._scene_num_envs = 0
-        self._session_to_slot.clear()
-        self._slot_to_session.clear()
-        self._slot_stepped.clear()
-        self._cached_init_key = None
-        self._cached_init_rel_state = None
-        self._cached_init_prev_ctrl = None
-        self._cached_init_reward_state = None
+        self._active_session = None
+        self._diverged = False
+        self._last_finite_motion = None
         self._render_dirty = True
         if env is None:
             return
         try:
-            # Detach tiled camera annotators cleanly before destroying the capture manager.
             manager = getattr(env, "capture_manager", None) or getattr(
                 getattr(env, "obs_manager", None), "capture_manager", None
             )
@@ -1596,9 +2052,8 @@ class RoboDojoEpisodeRuntime:
                 torch_mod.cuda.empty_cache()
 
     def close_slot(self, session_id: str) -> None:
-        slot_id = self._session_to_slot.pop(session_id, None)
-        if slot_id is not None:
-            self._slot_to_session.pop(slot_id, None)
+        if self._active_session == session_id:
+            self._active_session = None
         if self._scene_failed:
             self._release_scene()
             raise RuntimeError(
@@ -1606,7 +2061,7 @@ class RoboDojoEpisodeRuntime:
             )
 
     def close_episode(self) -> None:
-        self.close_slot("__default__")
+        self.close_slot(self._active_session or "__default__")
 
     def close(self) -> None:
         try:

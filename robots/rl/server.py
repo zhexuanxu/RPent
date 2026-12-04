@@ -58,6 +58,7 @@ from robots.rl.pool import (  # noqa: F401 - backwards-compatible re-exports
     create_router_app,
     is_oom_or_crash_error,
 )
+from robots.rl.pool.isaac_pear import presize_fd_table
 from robots.rl.pool.manager import _DEFAULT_VRAM_POLICY_GB  # noqa: F401
 from robots.rl.pool.worker import (
     DEFAULT_PORT_BASE,
@@ -107,6 +108,7 @@ def _add_robopaint_worker_options(parser: argparse.ArgumentParser) -> None:
 
 def main() -> None:
     _raise_nofile_limit()
+    presize_fd_table()
     environments = all_env_names()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)

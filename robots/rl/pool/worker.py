@@ -42,6 +42,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from robots.rl.envs.registry import all_env_names, get_env_spec
+from robots.rl.pool.isaac_pear import configure_cuda_visible_devices, presize_fd_table
 from rpent.utils.logging import get_logger
 
 logger = get_logger("rl_sim_pool")
@@ -200,7 +201,7 @@ def _configure_worker_gpu(environment: str, gpu: int | None) -> None:
 
         configure_egl_device(gpu)
     else:
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        configure_cuda_visible_devices(gpu)
         if environment == "robopaint" and (
             displays := os.getenv("ROBOPAINT_GPU_DISPLAYS")
         ):
@@ -816,6 +817,7 @@ def _build_worker_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     _raise_nofile_limit()
+    presize_fd_table()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     parser = _build_worker_parser()
     args = parser.parse_args()
