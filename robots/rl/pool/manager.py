@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1208,33 +1209,42 @@ class SimPoolManager:
             else None
         )
         for attempt in range(self.open_oom_retries + 1):
-            worker, reserve_token = await self._acquire_idle_worker(
-                is_disconnected,
-                avoid_gpus=avoid_gpus,
-                task_key=task_key,
-                task_slot_cap=task_slot_cap,
-                acquire_timeout_s=acquire_timeout_s,
-                preferred_case=preferred_case,
-            )
+            worker: _WorkerHandle | None = None
             sid = uuid4().hex
             cohort_id = req.get("cohort_id")
-            self._sessions[sid] = worker
-            self._session_cohorts[sid] = cohort_id
-            self._session_record_artifacts[sid] = record_artifacts
             closed_cleanly = False
+            rpc_dispatched = False
             try:
-                try:
-                    open_payload = {"op": "open", "session_id": sid, **req}
-                    if (
-                        preferred_case is not None
-                        and worker.retained_case == preferred_case
-                    ):
-                        open_payload["require_reuse"] = True
-                    worker.retained_case = None
-                    async def _do_open_rpc() -> dict[str, Any]:
+                async with (
+                    self._open_sem if self._open_sem is not None else nullcontext()
+                ):
+                    worker, reserve_token = await self._acquire_idle_worker(
+                        is_disconnected,
+                        avoid_gpus=avoid_gpus,
+                        task_key=task_key,
+                        task_slot_cap=task_slot_cap,
+                        acquire_timeout_s=acquire_timeout_s,
+                        preferred_case=preferred_case,
+                    )
+                    self._sessions[sid] = worker
+                    self._session_cohorts[sid] = cohort_id
+                    self._session_record_artifacts[sid] = record_artifacts
+                    try:
+                        if is_disconnected is not None and await is_disconnected():
+                            raise asyncio.CancelledError(
+                                "Client disconnected before open RPC"
+                            )
+                        open_payload = {"op": "open", "session_id": sid, **req}
+                        if (
+                            preferred_case is not None
+                            and worker.retained_case == preferred_case
+                        ):
+                            open_payload["require_reuse"] = True
+                        worker.retained_case = None
+                        rpc_dispatched = True
                         if self.open_rpc_timeout_s > 0.0:
                             try:
-                                return await asyncio.wait_for(
+                                result = await asyncio.wait_for(
                                     worker.rpc(open_payload),
                                     timeout=self.open_rpc_timeout_s,
                                 )
@@ -1245,15 +1255,10 @@ class SimPoolManager:
                                     f"Worker {worker.worker_id} open RPC timed out after "
                                     f"{self.open_rpc_timeout_s:.1f}s on GPU {worker.gpu}"
                                 ) from timeout_exc
-                        return await worker.rpc(open_payload)
-
-                    if self._open_sem is not None:
-                        async with self._open_sem:
-                            result = await _do_open_rpc()
-                    else:
-                        result = await _do_open_rpc()
-                finally:
-                    self._pending_vram.release(worker.gpu, reserve_token)
+                        else:
+                            result = await worker.rpc(open_payload)
+                    finally:
+                        self._pending_vram.release(worker.gpu, reserve_token)
                 worker.pending_opens = max(0, worker.pending_opens - 1)
                 eff_slots = result.get("effective_slots")
                 if (
@@ -1273,6 +1278,8 @@ class SimPoolManager:
                     raise asyncio.CancelledError("Client disconnected during open")
                 return {"session_id": sid, **result}
             except asyncio.CancelledError:
+                if worker is None:
+                    raise
                 self._sessions.pop(sid, None)
                 self._session_cohorts.pop(sid, None)
                 self._session_record_artifacts.pop(sid, None)
@@ -1280,12 +1287,14 @@ class SimPoolManager:
                     worker.pending_opens = max(0, worker.pending_opens - 1)
                     worker.active_sessions.discard(sid)
                     if not worker.replaced:
-                        if worker.slots_capacity <= 1:
+                        if rpc_dispatched and worker.slots_capacity <= 1:
                             asyncio.create_task(self._replace_worker(worker))
                         else:
                             self._release_worker_if_drained(worker)
                 raise
             except Exception as exc:
+                if worker is None:
+                    raise
                 self._sessions.pop(sid, None)
                 self._session_cohorts.pop(sid, None)
                 self._session_record_artifacts.pop(sid, None)

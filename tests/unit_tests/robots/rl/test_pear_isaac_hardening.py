@@ -807,3 +807,125 @@ def test_sim_pool_manager_max_concurrent_opens_gates_burst_without_limiting_acti
             await mgr.shutdown()
 
     asyncio.run(_run())
+
+
+def test_sim_pool_manager_max_concurrent_opens_prevents_phantom_vram_waits_and_queued_cancel_worker_kill() -> None:
+    """Queued opens must not accumulate phantom _pending_vram or kill idle single-slot workers on cancel."""
+    import asyncio
+    import sys
+
+    from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
+
+    async def _run_vram_burst() -> None:
+        mgr = SimPoolManager(
+            environment="maniskill",
+            gpus=[0],
+            num_workers=6,
+            sim_python=sys.executable,
+            sam3_endpoint=None,
+            max_concurrent_opens=2,
+            min_free_vram_gb=2.0,
+            open_est_vram_gb=1.0,
+            open_vram_wait_timeout_s=0.05,
+        )
+        mgr._vram_monitor = SimpleNamespace(  # type: ignore[assignment]
+            get_free_mib=lambda: asyncio.sleep(0, result={0: 4096.0}),
+            invalidate=lambda: None,
+            shutdown=lambda: None,
+        )
+
+        async def _slow_open(payload):
+            if payload["op"] == "open":
+                await asyncio.sleep(0.04)
+                return {"instruction": "ok"}
+            return {"done": True}
+
+        for wid in range(6):
+            proc = SimpleNamespace(
+                poll=lambda: None, pid=3000 + wid, kill=lambda: None, wait=lambda timeout=5: 0
+            )
+            w = _WorkerHandle(
+                worker_id=wid,
+                gpu=0,
+                proc=proc,
+                reader=None,  # type: ignore[arg-type]
+                writer=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
+            )
+            w.rpc = _slow_open  # type: ignore[method-assign]
+            mgr._workers.add(w)
+            mgr._idle.put_nowait(w)
+
+        try:
+            opened = await asyncio.gather(
+                *(mgr.open_session({"task": {"id": i}}) for i in range(6))
+            )
+            assert len(opened) == 6
+            assert mgr.health()["vram_waits"] == 0
+        finally:
+            mgr._workers.clear()
+            await mgr.shutdown()
+
+    async def _run_queued_cancel() -> None:
+        mgr = SimPoolManager(
+            environment="robolab",
+            gpus=[0],
+            num_workers=2,
+            slots_per_worker=1,
+            sim_python=sys.executable,
+            sam3_endpoint=None,
+            max_concurrent_opens=1,
+        )
+        mgr._vram_monitor = SimpleNamespace(  # type: ignore[assignment]
+            get_free_mib=lambda: asyncio.sleep(0, result={0: 70000.0}),
+            invalidate=lambda: None,
+            shutdown=lambda: None,
+        )
+        replaced: list[int] = []
+
+        async def _fake_replace(w):
+            w.replaced = True
+            replaced.append(w.worker_id)
+
+        mgr._replace_worker = _fake_replace  # type: ignore[method-assign]
+
+        async def _slow_open(payload):
+            if payload["op"] == "open":
+                await asyncio.sleep(0.06)
+                return {"instruction": "ok"}
+            return {"done": True}
+
+        for wid in range(2):
+            proc = SimpleNamespace(
+                poll=lambda: None, pid=4000 + wid, kill=lambda: None, wait=lambda timeout=5: 0
+            )
+            w = _WorkerHandle(
+                worker_id=wid,
+                gpu=0,
+                proc=proc,
+                reader=None,  # type: ignore[arg-type]
+                writer=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
+            )
+            w.rpc = _slow_open  # type: ignore[method-assign]
+            mgr._workers.add(w)
+            mgr._idle.put_nowait(w)
+
+        try:
+            t1 = asyncio.create_task(mgr.open_session({"task": {"id": 1}}))
+            await asyncio.sleep(0.01)
+            t2 = asyncio.create_task(mgr.open_session({"task": {"id": 2}}))
+            await asyncio.sleep(0.01)
+            t2.cancel()
+            try:
+                await t2
+            except asyncio.CancelledError:
+                pass
+            await t1
+            await asyncio.sleep(0.01)
+            assert replaced == []
+            assert mgr._idle.qsize() == 1
+        finally:
+            mgr._workers.clear()
+            await mgr.shutdown()
+
+    asyncio.run(_run_vram_burst())
+    asyncio.run(_run_queued_cancel())
