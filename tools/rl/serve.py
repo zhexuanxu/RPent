@@ -177,6 +177,7 @@ def _build_sim_cmd(
     if sim_cfg.get("libero_type"):
         cmd.extend(["--libero-type", str(sim_cfg["libero_type"])])
     for yaml_key, flag in (
+        ("max_concurrent_opens", "--max-concurrent-opens"),
         ("min_free_vram_gb", "--min-free-vram-gb"),
         ("open_est_vram_gb", "--open-est-vram-gb"),
         ("open_vram_wait_timeout_s", "--open-vram-wait-timeout-s"),
@@ -219,6 +220,7 @@ def _configure_robopaint(sim_cfg: dict[str, Any], sim_env: dict[str, str]) -> No
     if len({mapping[gpu] for gpu in gpus}) != len(gpus):
         raise ValueError("RoboPaint GPUs must use distinct Xorg displays")
     sim_env["ROBOPAINT_GPU_DISPLAYS"] = json.dumps(mapping)
+    sim_env.setdefault("RPENT_WORKER_CPU_CORES", "4")
     if assets := sim_cfg.get("assets_path"):
         player = Path(assets).resolve() / "AgentArk.x86_64"
         if not player.is_file():

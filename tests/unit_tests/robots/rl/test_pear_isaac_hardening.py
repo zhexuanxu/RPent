@@ -744,3 +744,66 @@ def test_robotwin_camera_optimizations_prevent_map_base_at_on_crazy_random_light
         task.get_obs()
     assert updates["render"] == 1
     assert updates["obs"] == 1
+
+
+def test_sim_pool_manager_max_concurrent_opens_gates_burst_without_limiting_active_sessions() -> None:
+    """max_concurrent_opens throttles simultaneous open RPCs while keeping all opened sessions active."""
+    import asyncio
+    import sys
+
+    from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
+
+    async def _run() -> None:
+        mgr = SimPoolManager(
+            environment="libero",
+            gpus=[0],
+            num_workers=6,
+            sim_python=sys.executable,
+            sam3_endpoint=None,
+            max_concurrent_opens=2,
+        )
+        mgr._vram_monitor = SimpleNamespace(  # type: ignore[assignment]
+            get_free_mib=lambda: asyncio.sleep(0, result={0: 70000.0}),
+            invalidate=lambda: None,
+            shutdown=lambda: None,
+        )
+        inflight_opens = 0
+        peak_inflight_opens = 0
+
+        async def _slow_open_rpc(payload):
+            nonlocal inflight_opens, peak_inflight_opens
+            if payload["op"] == "open":
+                inflight_opens += 1
+                peak_inflight_opens = max(peak_inflight_opens, inflight_opens)
+                await asyncio.sleep(0.03)
+                inflight_opens -= 1
+                return {"instruction": "ok"}
+            return {"done": True}
+
+        for wid in range(6):
+            proc = SimpleNamespace(
+                poll=lambda: None, pid=2000 + wid, kill=lambda: None, wait=lambda timeout=5: 0
+            )
+            w = _WorkerHandle(
+                worker_id=wid,
+                gpu=0,
+                proc=proc,
+                reader=None,  # type: ignore[arg-type]
+                writer=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
+            )
+            w.rpc = _slow_open_rpc  # type: ignore[method-assign]
+            mgr._workers.add(w)
+            mgr._idle.put_nowait(w)
+
+        try:
+            opened = await asyncio.gather(
+                *(mgr.open_session({"task": {"suite": "libero_goal", "task": i}}) for i in range(6))
+            )
+            assert len(opened) == 6
+            assert peak_inflight_opens == 2
+            assert mgr.health()["active_sessions"] == 6
+        finally:
+            mgr._workers.clear()
+            await mgr.shutdown()
+
+    asyncio.run(_run())

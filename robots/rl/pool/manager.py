@@ -197,6 +197,7 @@ class SimPoolManager:
         max_episodes_per_worker: int = 30,
         sleepable: bool = False,
         max_concurrent_spawns: int = 16,
+        max_concurrent_opens: int | None = None,
         log_dir: Path | None = None,
         min_free_vram_gb: float | None = None,
         open_est_vram_gb: float | None = None,
@@ -244,6 +245,12 @@ class SimPoolManager:
         self.max_episodes_per_worker = max_episodes_per_worker
         self.sleepable = sleepable
         self.max_concurrent_spawns = max_concurrent_spawns
+        if max_concurrent_opens is None:
+            env_max_opens = os.environ.get("RPENT_MAX_CONCURRENT_OPENS")
+            max_concurrent_opens = (
+                int(env_max_opens) if env_max_opens not in (None, "") else None
+            )
+        self.max_concurrent_opens = max_concurrent_opens
         self.log_dir = log_dir
         resolved_quality = (
             (render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast")
@@ -347,6 +354,11 @@ class SimPoolManager:
         self._spawn_sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(max_concurrent_spawns)
             if max_concurrent_spawns > 0
+            else None
+        )
+        self._open_sem: asyncio.Semaphore | None = (
+            asyncio.Semaphore(self.max_concurrent_opens)
+            if self.max_concurrent_opens is not None and self.max_concurrent_opens > 0
             else None
         )
 
@@ -1219,21 +1231,27 @@ class SimPoolManager:
                     ):
                         open_payload["require_reuse"] = True
                     worker.retained_case = None
-                    if self.open_rpc_timeout_s > 0.0:
-                        try:
-                            result = await asyncio.wait_for(
-                                worker.rpc(open_payload),
-                                timeout=self.open_rpc_timeout_s,
-                            )
-                        except (TimeoutError, asyncio.TimeoutError) as timeout_exc:
-                            if getattr(worker, "slots_capacity", 1) <= 1:
-                                worker.alive = False
-                            raise RuntimeError(
-                                f"Worker {worker.worker_id} open RPC timed out after "
-                                f"{self.open_rpc_timeout_s:.1f}s on GPU {worker.gpu}"
-                            ) from timeout_exc
+                    async def _do_open_rpc() -> dict[str, Any]:
+                        if self.open_rpc_timeout_s > 0.0:
+                            try:
+                                return await asyncio.wait_for(
+                                    worker.rpc(open_payload),
+                                    timeout=self.open_rpc_timeout_s,
+                                )
+                            except (TimeoutError, asyncio.TimeoutError) as timeout_exc:
+                                if getattr(worker, "slots_capacity", 1) <= 1:
+                                    worker.alive = False
+                                raise RuntimeError(
+                                    f"Worker {worker.worker_id} open RPC timed out after "
+                                    f"{self.open_rpc_timeout_s:.1f}s on GPU {worker.gpu}"
+                                ) from timeout_exc
+                        return await worker.rpc(open_payload)
+
+                    if self._open_sem is not None:
+                        async with self._open_sem:
+                            result = await _do_open_rpc()
                     else:
-                        result = await worker.rpc(open_payload)
+                        result = await _do_open_rpc()
                 finally:
                     self._pending_vram.release(worker.gpu, reserve_token)
                 worker.pending_opens = max(0, worker.pending_opens - 1)

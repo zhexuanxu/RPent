@@ -429,3 +429,5 @@ pytest tests/unit_tests/robots/rl/test_rl_core.py \
        tests/unit_tests/robots/rl/test_maniskill_episode.py \
        tests/unit_tests/robots/robolab/ -v
 ```
+
+- **Burst-safe `max_concurrent_opens` & RoboPaint CPU affinity**: `SimPoolManager` supports `--max-concurrent-opens` (`max_concurrent_opens` in `serve.py` YAMLs) to bound simultaneous cold-launch RPCs (such as Unity `AgentArk.x86_64` startup waves) without restricting steady-state active sessions, while `_configure_robopaint` defaults `RPENT_WORKER_CPU_CORES=4` so Unity PhysX does not spawn 100+ threads per worker on high-core servers.
