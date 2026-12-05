@@ -94,6 +94,7 @@ def _register_common_routes(
     health_fn,
     close_cohort_fn,
     close_session_fn,
+    close_all_sessions_fn,
     sleep_fn,
     wake_fn,
 ) -> None:
@@ -104,6 +105,10 @@ def _register_common_routes(
     @app.post("/cohorts/{cohort_id}/close")
     async def close_cohort(cohort_id: str):
         return await close_cohort_fn(cohort_id)
+
+    @app.post("/sessions/close_all")
+    async def close_all_sessions():
+        return await close_all_sessions_fn()
 
     @app.post("/sessions/{session_id}/close")
     async def close_session(session_id: str):
@@ -137,6 +142,7 @@ def create_app(manager: SimPoolManager) -> FastAPI:
         health_fn=_health,
         close_cohort_fn=lambda cid: manager.close_cohort(cid),
         close_session_fn=lambda sid: manager.close_session(sid),
+        close_all_sessions_fn=lambda: manager.close_all_sessions(),
         sleep_fn=lambda: manager.sleep(),
         wake_fn=lambda: manager.wake(),
     )
@@ -218,6 +224,7 @@ def create_router_app(router: SimPoolRouter) -> FastAPI:
         health_fn=router.health,
         close_cohort_fn=router.close_cohort,
         close_session_fn=router.close_session,
+        close_all_sessions_fn=router.close_all_sessions,
         sleep_fn=lambda: router.lifecycle("sleep"),
         wake_fn=lambda: router.lifecycle("wake"),
     )

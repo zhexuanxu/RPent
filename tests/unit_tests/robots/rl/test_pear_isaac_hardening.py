@@ -929,3 +929,89 @@ def test_sim_pool_manager_max_concurrent_opens_prevents_phantom_vram_waits_and_q
 
     asyncio.run(_run_vram_burst())
     asyncio.run(_run_queued_cancel())
+
+
+def test_sim_pool_close_all_sessions_releases_orphan_sessions_in_manager_and_router() -> None:
+    """POST /sessions/close_all drains orphan sessions cleanly on both SimPoolManager and SimPoolRouter."""
+    import asyncio
+    import sys
+
+    import httpx
+
+    from robots.rl.pool.http_app import create_app, create_router_app
+    from robots.rl.pool.manager import SimPoolManager, _WorkerHandle
+    from robots.rl.pool.router import SimPoolRouter
+
+    async def _run() -> None:
+        mgr = SimPoolManager(
+            environment="libero",
+            gpus=[0],
+            num_workers=3,
+            sim_python=sys.executable,
+            sam3_endpoint=None,
+        )
+        mgr._vram_monitor = SimpleNamespace(  # type: ignore[assignment]
+            get_free_mib=lambda: asyncio.sleep(0, result={0: 70000.0}),
+            invalidate=lambda: None,
+            shutdown=lambda: None,
+        )
+
+        async def _fake_rpc(payload):
+            if payload["op"] == "open":
+                return {"instruction": "ok"}
+            return {"done": True}
+
+        for wid in range(3):
+            proc = SimpleNamespace(
+                poll=lambda: None, pid=5000 + wid, kill=lambda: None, wait=lambda timeout=5: 0
+            )
+            w = _WorkerHandle(
+                worker_id=wid,
+                gpu=0,
+                proc=proc,
+                reader=None,  # type: ignore[arg-type]
+                writer=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
+            )
+            w.rpc = _fake_rpc  # type: ignore[method-assign]
+            mgr._workers.add(w)
+            mgr._idle.put_nowait(w)
+
+        app = create_app(mgr)
+        backend_transport = httpx.ASGITransport(app=app)
+        router = SimPoolRouter(environment="libero", backends=["http://backend"])
+        router._client = httpx.AsyncClient(transport=backend_transport)
+        router._capacity = {"http://backend": 3}
+        router_app = create_router_app(router)
+        router_transport = httpx.ASGITransport(app=router_app)
+
+        try:
+            async with httpx.AsyncClient(
+                transport=router_transport, base_url="http://router"
+            ) as client:
+                r1 = await client.post(
+                    "/sessions/open", json={"task": {"suite": "libero_goal", "task": 0}}
+                )
+                r2 = await client.post(
+                    "/sessions/open", json={"task": {"suite": "libero_goal", "task": 1}}
+                )
+                assert r1.status_code == 200
+                assert r2.status_code == 200
+                h_before = (await client.get("/health")).json()
+                assert h_before["active_sessions"] == 2
+                assert h_before["workers_idle"] == 1
+                assert router._reserved["http://backend"] == 2
+
+                reset = (await client.post("/sessions/close_all", json={})).json()
+                assert reset["closed"] == 2
+                assert reset["active_sessions"] == 0
+                assert reset["workers_idle"] == 3
+                assert reset["workers_total"] == 3
+                assert router._reserved["http://backend"] == 0
+                assert len(router._sessions) == 0
+        finally:
+            await router.shutdown()
+            mgr._workers.clear()
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+

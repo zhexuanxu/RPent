@@ -500,6 +500,29 @@ class SimPoolRouter:
         closed = sum(int(r.get("closed", 0)) for r in results if isinstance(r, dict))
         return {"cohort_id": cohort_id, "closed": closed}
 
+    async def close_all_sessions(self) -> dict[str, Any]:
+        """Close all open sessions across every backend and clear router reservations."""
+        assert self._client is not None
+        self._sessions.clear()
+        for url in self.backends:
+            self._reserved[url] = 0
+
+        async def _close_backend(url: str) -> dict[str, Any]:
+            resp = await self._client.post(
+                f"{url}/sessions/close_all", json={}, timeout=180.0
+            )
+            resp.raise_for_status()
+            return {"url": url, **resp.json()}
+
+        rows = list(
+            await asyncio.gather(*(_close_backend(url) for url in self.backends))
+        )
+        health = await self.health()
+        return {
+            "closed": sum(int(r.get("closed", 0)) for r in rows),
+            **health,
+        }
+
     async def lifecycle(self, action: str) -> dict[str, Any]:
         assert self._client is not None
         assert action in ("sleep", "wake")

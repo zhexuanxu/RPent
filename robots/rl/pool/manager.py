@@ -1587,6 +1587,30 @@ class SimPoolManager:
             asyncio.create_task(self._replace_worker(worker))
             return {"closed": True, "recycled": True}
 
+    async def close_all_sessions(self) -> dict[str, Any]:
+        """Close all currently open sessions (e.g. orphan sessions after a client crash/stop)."""
+        session_ids = list(self._sessions)
+        results = (
+            await asyncio.gather(
+                *(self.close_session(sid) for sid in session_ids),
+                return_exceptions=True,
+            )
+            if session_ids
+            else []
+        )
+        if self._bg_close_tasks:
+            await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
+        await self._wait_pending_cleanups()
+        self._cohort_workers.clear()
+        closed = sum(1 for r in results if isinstance(r, dict) and r.get("closed"))
+        h = self.health()
+        return {
+            "closed": closed,
+            "active_sessions": h["active_sessions"],
+            "workers_idle": h["workers_idle"],
+            "workers_total": h["workers_total"],
+        }
+
     async def _drain_workers(self) -> None:
         self._sessions.clear()
         self._session_cohorts.clear()
