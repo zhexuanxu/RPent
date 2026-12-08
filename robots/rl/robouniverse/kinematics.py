@@ -197,7 +197,7 @@ def _load_arm(
     if (
         len(indices) != joint_count
         or len(chain_units) != joint_count
-        or len(fingers) != 2
+        or len(fingers) not in (1, 2)
     ):
         raise ValueError(
             "URDF and joint mappings must match the native arm and gripper"
@@ -206,8 +206,8 @@ def _load_arm(
         units[i] != "m" for i in fingers
     ):
         raise ValueError("URDF joint and gripper units must match native joint units")
-    closed = _vector(gripper["closed"], 2, "closed finger targets")
-    opened = _vector(gripper["open"], 2, "open finger targets")
+    closed = _vector(gripper["closed"], len(fingers), "closed finger targets")
+    opened = _vector(gripper["open"], len(fingers), "open finger targets")
     for endpoint in (closed, opened):
         if np.any(endpoint < lower[fingers]) or np.any(endpoint > upper[fingers]):
             raise ValueError(
@@ -260,6 +260,31 @@ def _mounting_frame(arms: dict[str, _Arm], forward_in_world: Any) -> Coordinates
     return Coordinates(origin, basis, tcp="calibrated_grasp_tcp")
 
 
+def _infer_dual_arm_forward(mounts: Mapping[str, Any]) -> list[float]:
+    """Infer a horizontal general-frame +X direction for nonparallel dual-arm mounts."""
+    rot_l = _rotation(mounts["left"]["mount_quat_wxyz"], "left mount orientation")
+    rot_r = _rotation(mounts["right"]["mount_quat_wxyz"], "right mount orientation")
+    f_l = _horizontal_forward(rot_l.apply([1.0, 0.0, 0.0]))
+    f_r = _horizontal_forward(rot_r.apply([1.0, 0.0, 0.0]))
+    if float(f_l @ f_r) >= 1.0 - 1e-4:
+        return f_l.tolist()
+    bisect = f_l + f_r
+    bisect[2] = 0.0
+    bisect_norm = float(np.linalg.norm(bisect))
+    if bisect_norm >= 0.35:
+        return (bisect / bisect_norm).tolist()
+    p_l = _vector(mounts["left"]["mount_xyz_m"], 3, "left mount xyz")
+    p_r = _vector(mounts["right"]["mount_xyz_m"], 3, "right mount xyz")
+    lateral = p_l - p_r
+    lateral[2] = 0.0
+    lat_norm = float(np.linalg.norm(lateral))
+    if lat_norm >= 1e-6:
+        u_lat = lateral / lat_norm
+        forward = np.cross(u_lat, np.array([0.0, 0.0, 1.0]))
+        return (forward / np.linalg.norm(forward)).tolist()
+    return f_l.tolist()
+
+
 def _default_config(
     meta: Mapping[str, Any], mounts: Mapping[str, Any], forward_in_world: Any = None
 ) -> dict:
@@ -271,7 +296,13 @@ def _default_config(
             urdf = _MODELS / "panda_arm.urdf"
             base, tip = "panda_link0", "panda_hand"
             joints = [f"panda_joint{i}" for i in range(1, 8)]
-            fingers = ["panda_finger_joint1", "panda_finger_joint2"]
+            fingers = [
+                f
+                for f in ("panda_finger_joint1", "panda_finger_joint2")
+                if f in native_indices
+            ]
+            if not fingers:
+                raise KeyError("panda_finger_joint1")
             offset, rotation = [-2e-6, 0.0, 0.103136], _FRANKA_TCP_QUAT
         else:
             urdf = Path(meta["piper_urdf"])
@@ -299,7 +330,7 @@ def _default_config(
             **mounts[arm],
             "gripper": {
                 "joint_names": fingers,
-                "closed": [0.0, 0.0],
+                "closed": [0.0] * len(fingers),
                 "open": open_targets,
             },
         }
@@ -321,7 +352,11 @@ class RoboUniverseKinematics:
 
     @classmethod
     def from_config(
-        cls, calibration: str | Path | Mapping[str, Any], meta: Mapping[str, Any]
+        cls,
+        calibration: str | Path | Mapping[str, Any],
+        meta: Mapping[str, Any],
+        *,
+        allow_auxiliary_joints: bool = False,
     ) -> RoboUniverseKinematics:
         """Load a trusted per-case calibration and validate the native joint schema.
 
@@ -385,7 +420,14 @@ class RoboUniverseKinematics:
         mapped = [
             idx for arm in models.values() for idx in (*arm.indices, *arm.fingers)
         ]
-        if sorted(mapped) != list(range(count)):
+        if allow_auxiliary_joints:
+            if len(set(mapped)) != len(mapped) or any(
+                idx < 0 or idx >= count for idx in mapped
+            ):
+                raise ValueError(
+                    "Calibration must map distinct in-range native joint indices"
+                )
+        elif sorted(mapped) != list(range(count)):
             raise ValueError("Calibration must map every native joint exactly once")
         frame = _mounting_frame(models, calibration.get("forward_in_world"))
         return cls(frame, models, lower, upper)
@@ -408,8 +450,15 @@ class RoboUniverseKinematics:
             if not mounts:
                 continue
             try:
-                config = _default_config(meta, mounts, forward)
-                model = cls.from_config(config, meta)
+                resolved_forward = forward
+                if (
+                    resolved_forward is None
+                    and meta.get("robot") == "agilex"
+                    and {"left", "right"} <= set(mounts)
+                ):
+                    resolved_forward = _infer_dual_arm_forward(mounts)
+                config = _default_config(meta, mounts, resolved_forward)
+                model = cls.from_config(config, meta, allow_auxiliary_joints=True)
                 if measured:
                     model._check_tip_frames(mounts, joint_position)
                 return model
@@ -575,10 +624,21 @@ class RoboUniverseKinematics:
         return target
 
     def opening(self, q: Sequence[float], arm: str | None = None) -> float:
-        """Measure normalised opening from the two calibrated finger positions."""
+        """Measure normalised opening from the calibrated finger positions."""
         model = self._arm(arm)
         native = _vector(q, len(self._lower), "measured joint position")
         fractions = (native[model.fingers] - model.closed) / (
             model.opened - model.closed
         )
         return float(np.clip(np.mean(fractions), 0.0, 1.0))
+
+    def jaw_mm(self, q: Sequence[float], arm: str | None = None) -> float:
+        """Measure physical inner jaw clearance in millimetres from prismatic fingers."""
+        model = self._arm(arm)
+        native = _vector(q, len(self._lower), "measured joint position")
+        signs = np.sign(model.opened - model.closed)
+        displacements_m = np.maximum(
+            0.0, (native[model.fingers] - model.closed) * signs
+        )
+        scale = 2.0 if len(model.fingers) == 1 else 1.0
+        return float(np.sum(displacements_m) * scale * 1000.0)

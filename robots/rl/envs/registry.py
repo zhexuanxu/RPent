@@ -942,7 +942,7 @@ for _spec in (
         primitives_cls_name="RoboUniverseRLPrimitives",
         backend_cls=RoboUniverseBackend,
         finalize_on_exit=True,
-        custom_system_prompt=True,
+        custom_system_prompt=False,
     ),
     EnvSpec(
         name="real_franka",

@@ -527,11 +527,26 @@ async def run_episode(
                     progress_score = executed.get("progress_score")
                 terminal_fields = _terminal_envelope(executed)
                 if finalize_on_exit and done:
-                    reason = (
-                        "model_finish"
-                        if parsed_calls[0]["name"] == "finish"
-                        else "environment_step_limit"
-                    )
+                    if parsed_calls[0]["name"] == "finish":
+                        reason = "model_finish"
+                    elif success and not truncated:
+                        try:
+                            body = json.loads(executed.get("text") or "{}")
+                        except ValueError:
+                            body = {}
+                        rep_steps = body.get("env_steps")
+                        if rep_steps is None and isinstance(
+                            body.get("final_state"), dict
+                        ):
+                            rep_steps = body["final_state"].get("env_steps")
+                        reason = (
+                            "success"
+                            if isinstance(rep_steps, int)
+                            and rep_steps < max_episode_steps
+                            else "environment_step_limit"
+                        )
+                    else:
+                        reason = "environment_step_limit"
                     break
             else:
                 if not done and turns >= max_turns:

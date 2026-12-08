@@ -73,10 +73,6 @@ def test_unified_registry_resolutions_and_prompts_have_no_finish_or_typos():
             assert "back_project" not in tool_names
             assert "finish" not in tool_names
             assert "submit_painting" in tool_names
-        elif env_name == "robouniverse":
-            assert "back_project" not in sys_prompt
-            assert "back_project" not in tool_names
-            assert "finish" in tool_names
         else:
             assert "back_project(mask_id=" in sys_prompt
             assert "back_project" in tool_names

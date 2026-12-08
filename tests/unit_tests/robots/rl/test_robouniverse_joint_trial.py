@@ -14,12 +14,9 @@
 
 """Check the single-tick and bounded tracking protocols on a measured joint backend."""
 
-import io
 import json
 
-import numpy as np
 import pytest
-from PIL import Image
 
 from tests.unit_tests.robots.rl.test_robouniverse_episode import (
     FakeRoboUniverse,
@@ -96,9 +93,9 @@ def test_joint_tracking_stops_batch_at_unmet_target_with_mixed_units():
 
 
 @pytest.mark.parametrize("route", ["physical_budget", "request_limit"])
-def test_evaluator_and_physical_caps_bypass_finish_confirmation(route):
+def test_evaluator_and_physical_caps_grade_once(route):
     env = DampedRobot(response=0.0)
-    host, _ = _host(env, budget=2, joint_target_ticks=4, confirm_finish=True)
+    host, _ = _host(env, budget=2, joint_target_ticks=4)
     try:
         if route == "physical_budget":
             result = _execute(host, [0.3] * 9, [0.4] * 9)
@@ -110,28 +107,7 @@ def test_evaluator_and_physical_caps_bypass_finish_confirmation(route):
             assert env.observation_step == 0
         assert result["done"]
         assert env.grades == 1
-        assert _call(host, "finish")["done"] and env.grades == 1
-    finally:
-        host.close()
-
-
-def test_confirmation_presents_current_overview_once_and_allows_more_motion():
-    env = DampedRobot(verdict="success")
-    host, _ = _host(env, joint_target_ticks=4, confirm_finish=True)
-    try:
-        _execute(host, [0.0] * 9)
-        result = _call(host, "finish")
-        confirmation = json.loads(result["text"])
-        assert not result["done"] and env.grades == 0
-        assert confirmation["status"] == "confirmation_required"
-        assert confirmation["native_step"] == env.observation_step == 1
-        assert confirmation["camera"] == "external"
-        assert len(result["images"]) == 1
-        assert np.asarray(Image.open(io.BytesIO(result["images"][0])))[0, 0, 0] == 1
-        _execute(host, [0.0] * 9)
-        assert env.observation_step == 2
-        assert _call(host, "finish")["success"]
-        assert _call(host, "finish")["success"]
-        assert env.grades == 1
+        second = host.execute({"name": "finish", "arguments": {}, "finalize": True})
+        assert second["done"] and env.grades == 1
     finally:
         host.close()

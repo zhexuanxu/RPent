@@ -323,6 +323,16 @@ class ActionBatch:
                     reason = partial_reason or result.data.get("error") or "partial"
             if reason is not None:
                 break
+        if results and tk.infrastructure_error is None and not tk._primitives.ended:
+            after_batch = getattr(tk._primitives, "after_action_batch", None)
+            if callable(after_batch):
+                after_batch()
+                if tk.infrastructure_error is not None:
+                    reason = reason or "infrastructure_error"
+                elif tk.solved():
+                    reason = "terminated"
+                elif tk._primitives.ended and reason is None:
+                    reason = "truncated"
         if reason is not None:
             tk.workflow_stats["batch_pauses"] = (
                 tk.workflow_stats.get("batch_pauses", 0) + 1
@@ -507,7 +517,7 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
                 ),
             )
         )
-    if spec.custom_system_prompt:
+    if spec.custom_system_prompt or bool(variables.get("native_joint_actions", False)):
         return spec.load_primitives_cls().render_system_prompt(variables)
     include_cheatsheet = variables.get("include_orientation_cheatsheet")
     if include_cheatsheet is None:
@@ -616,8 +626,9 @@ def episode_tools(
         _input_schema=schema,
         description=batch.description.replace("1..K", f"1..{max_actions}"),
     )
+    action_owner = primitives_cls if perception is None else perception
     segment = owner.segment
-    if primitives_cls.rgb_only_segmentation:
+    if action_owner.rgb_only_segmentation:
         segment = replace(
             segment,
             description=(
@@ -630,9 +641,6 @@ def episode_tools(
         (owner.view_env, segment, owner.back_project), camera_groups, strict=True
     )
     declarations = [(decl, cameras) for decl, cameras in perception_tools if cameras]
-    action_owner = primitives_cls if perception is None else perception
-    if spec.finalize_on_exit:
-        declarations.append((action_owner.finish, ()))
     publisher = (
         strict_tool if action_owner.native_joint_actions else publish_tool_schema
     )

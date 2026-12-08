@@ -130,7 +130,8 @@ def test_pool_offers_public_views_and_exact_joint_actions(robot, joints):
     try:
         tools = {tool["function"]["name"]: tool["function"] for tool in opened["tools"]}
         assert opened["finalize_on_exit"] is True
-        assert set(tools) == {"view_env", "execute_actions", "finish"}
+        assert set(tools) == {"view_env", "execute_actions"}
+        assert "finish" not in tools
         assert "set_joint_positions" in opened["system_prompt"]
         assert "back_project" not in opened["system_prompt"]
         assert not opened["done"]
@@ -155,7 +156,6 @@ def test_pool_offers_public_views_and_exact_joint_actions(robot, joints):
             "external",
             "wrist",
         ]
-        assert "finalize" not in tools["finish"]["parameters"]["properties"]
 
         images = _call(host, "view_env", camera="all")
         assert [entry["camera"] for entry in json.loads(images["text"])["images"]] == [
@@ -193,12 +193,12 @@ def test_pool_offers_public_views_and_exact_joint_actions(robot, joints):
 
 
 @pytest.mark.parametrize("verdict", ["success", "failure", "inconclusive"])
-def test_finish_grades_once_without_stepping_or_marking_a_timeout(verdict):
+def test_evaluator_finalize_grades_once_without_stepping_or_marking_a_timeout(verdict):
     env = FakeRoboUniverse(verdict=verdict)
     host, _ = _host(env)
     try:
         for _ in range(2):
-            result = _call(host, "finish")
+            result = host.execute({"name": "finish", "arguments": {}, "finalize": True})
             assert result["done"]
             assert result["success"] is (verdict == "success")
             assert not result["truncated"]
@@ -224,7 +224,7 @@ def test_step_budget_grades_once_and_stops_batch(verdict):
         assert result["truncated"] is (verdict != "success")
         assert json.loads(result["text"])["executed_count"] == 1
         assert env.observation_step == 1
-        _call(host, "finish")
+        host.execute({"name": "finish", "arguments": {}, "finalize": True})
         assert env.grades == 1
     finally:
         host.close()
@@ -234,11 +234,11 @@ def test_verifier_failure_is_infrastructure_error():
     env = FakeRoboUniverse(fail_verifier=True)
     host, _ = _host(env)
     try:
-        result = _call(host, "finish")
+        result = host.execute({"name": "finish", "arguments": {}, "finalize": True})
         assert result["done"]
         assert result["infrastructure_error"] is not None
         assert not result["success"]
-        _call(host, "finish")
+        host.execute({"name": "finish", "arguments": {}, "finalize": True})
         assert env.grades == 1
     finally:
         host.close()
@@ -338,7 +338,7 @@ def test_invalid_native_observation_fences_off_later_actions_and_scoring():
         assert failed["done"] and failed["infrastructure_error"] is not None
         _call(host, "execute_actions", actions=[_action(9, 0.2)])
         assert env.observation_step == 1
-        finished = _call(host, "finish")
+        finished = host.execute({"name": "finish", "arguments": {}, "finalize": True})
         assert finished["done"] and not finished["success"]
         assert env.grades == 0
     finally:
@@ -509,21 +509,118 @@ def test_native_session_closes_even_if_artifact_finalization_fails():
     assert env.closed
 
 
-def test_evaluator_can_grade_once_independently_of_finish_confirmation():
-    env = FakeRoboUniverse(verdict="success")
-    host, _ = _host(env, confirm_finish=True)
+def test_model_cannot_call_finish_while_evaluator_finalize_works_and_auto_probe_terminates(
+    monkeypatch,
+):
+    from robots.rl.envs.robouniverse import RoboUniverseRLPrimitives
+    from robots.rl.geometry import Coordinates
+
+    class Calibration:
+        arms = ("arm",)
+        frame = Coordinates(np.array([0.0, 0.0, 0.5]), np.eye(3))
+
+        def pose(self, q, arm):
+            return np.array([0.3 + q[0], 0.0, 0.1]), np.array([np.pi, 0.0, 0.0])
+
+        def opening(self, q, arm):
+            return 1.0
+
+        def jaw_mm(self, q, arm):
+            return 80.0
+
+        def waypoints(self, q, arm, xyz_m, rpy_rad):
+            target = q.copy()
+            target[0] = xyz_m[0] - 0.3
+            return [(xyz_m, rpy_rad, target)]
+
+    monkeypatch.setattr(
+        RoboUniverseRLPrimitives,
+        "_load_calibration",
+        staticmethod(lambda _meta, _joints: Calibration()),
+    )
+
+    class AutoProbeEnv(FakeRoboUniverse):
+        def __init__(self):
+            super().__init__(verdict="success")
+            self.probes = 0
+            self.ready_to_succeed = False
+
+        def get_camera_rgbd(self):
+            depth = np.full((24, 32), 1.0, dtype=np.float32)
+            K = [[32.0, 0.0, 16.0], [0.0, 32.0, 12.0], [0.0, 0.0, 1.0]]
+            # USD camera at (0.3, 0.0, 1.5) looking straight down (-Z_usd = -Z_world):
+            # local +X_usd = +X_world, +Y_usd = -Y_world, +Z_usd = +Z_world -> det = -1? No, right-handed:
+            # +X_usd = [1, 0, 0], +Y_usd = [0, 1, 0], +Z_usd = [0, 0, 1] -> -Z_usd looks down -Z_world!
+            c2w = [
+                [1.0, 0.0, 0.0, 0.3],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 1.5],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+            return {
+                cam: {"depth_m": depth, "intrinsic_K": K, "camera_to_world": c2w}
+                for cam in ("external", "wrist")
+            }
+
+        def probe_success(self):
+            self.probes += 1
+            return self.ready_to_succeed
+
+    mask = np.zeros((24, 32), dtype=bool)
+    mask[8:16, 12:20] = True
+    seg = SimpleNamespace(found=True, mask=mask, box=None, score=0.95, reason=None)
+    env = AutoProbeEnv()
+    host = _WorkerSessionHost("robouniverse", None, 120.0, None, None, None)
+    host._build_env = lambda *args, **kwargs: env
+    host._get_sam3 = lambda: SimpleNamespace(segment=lambda *a, **kw: seg)
+    opened = host.open(
+        {
+            "task": {"case": "fixture", "seed": 0},
+            "max_episode_steps": 20,
+            "image_size": 32,
+            "include_jaw_mm": True,
+        }
+    )
     try:
-        invalid = _call(host, "finish", finalize=True)
-        assert not invalid["done"] and env.grades == 0
-        first = _call(host, "finish")
-        assert not first["done"] and len(first["images"]) == 1
-        assert json.loads(first["text"])["status"] == "confirmation_required"
-        for _ in range(2):
-            forced = host.execute({"name": "finish", "arguments": {}, "finalize": True})
-            assert forced["done"] and forced["success"] and not forced["truncated"]
-            fields = json.loads(forced["text"])
-            assert fields["verdict"] == "success" and fields["env_steps"] == 0
-            assert env.grades == 1
+        tool_names = [item["function"]["name"] for item in opened["tools"]]
+        assert tool_names == ["view_env", "segment", "back_project", "execute_actions"]
+        init_obs = json.loads(opened["initial_observation"])
+        assert init_obs["state"]["jaw_mm"] == 80.0
+        # Back-project optical center [12, 16] at depth=1.0m from camera (0.3, 0.0, 1.5) looking -Z:
+        # world point = (0.3, 0.0, 0.5) -> general frame (origin [0, 0, 0.5]) = [30.0, 0.0, 0.0] cm!
+        bp = json.loads(
+            _call(host, "back_project", pixel=[12, 16], camera="external", step=0)[
+                "text"
+            ]
+        )
+        np.testing.assert_allclose(bp["world_xyz"], [30.0, 0.0, 0.0], atol=1.6)
+        seg_res = json.loads(
+            _call(host, "segment", prompt="target", camera="external")["text"]
+        )
+        assert (
+            "world_xyz" in seg_res
+            and "top_z_cm" in seg_res
+            and "size_xyz_cm" in seg_res
+        )
+        # First move: probe returns False -> episode continues
+        r1 = _call(
+            host,
+            "execute_actions",
+            actions=[{"action": "move_to", "xyz": [35.0, 0.0, 10.0]}],
+        )
+        assert not r1["done"] and not r1["success"] and env.probes == 1
+        # Second move: probe returns True -> episode auto-terminates with success!
+        env.ready_to_succeed = True
+        r2 = _call(
+            host,
+            "execute_actions",
+            actions=[{"action": "move_to", "xyz": [40.0, 0.0, 10.0]}],
+        )
+        assert r2["done"] and r2["success"] and not r2["truncated"]
+        assert json.loads(r2["text"])["final_state"]["terminated"] is True
+        # Evaluator finalization returns cached success without re-running finish()
+        forced = host.execute({"name": "finish", "arguments": {}, "finalize": True})
+        assert forced["done"] and forced["success"] and env.grades == 0
     finally:
         host.close()
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RoboUniverse's RGB observations, joint actuation, and terminal verifier."""
+"""RoboUniverse RGB-D observations, Cartesian/joint actuation, and auto-verifier."""
 
 from __future__ import annotations
 
@@ -30,8 +30,7 @@ from scipy.spatial.transform import Rotation
 from robots.rl.envs import CAMERAS
 from robots.rl.perception import RecordedPerception
 from robots.rl.toolkit import ActionBatch, DualArmBatch
-from robots.rl.units import CENTIMETERS
-from rpent.session import EnvState, StepRecord
+from rpent.session import EnvState
 from rpent.tools import ToolResult, tool
 from rpent.utils.logging import get_logger
 
@@ -41,7 +40,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_JOINT_COUNTS = {"franka": 9, "agilex": 16}
+_MIN_JOINT_COUNTS = {"franka": 8, "agilex": 16}
 _VERDICTS = {"success", "failure", "inconclusive"}
 _EMPTY_WORLD = np.empty((0, 0, 3), dtype=np.float32)
 
@@ -51,7 +50,7 @@ class JointPositionsAction(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     action: Literal["set_joint_positions"]
-    positions: Annotated[list[float], Field(min_length=9, max_length=16)]
+    positions: Annotated[list[float], Field(min_length=8, max_length=32)]
 
 
 class JointActionBatch(ActionBatch):
@@ -75,96 +74,73 @@ class JointActionBatch(ActionBatch):
 
 
 class RoboUniverseRLPrimitives(RecordedPerception):
-    """Bridge one official RoboUniverse episode to RPent tools."""
+    """Bridge one official RoboUniverse episode to RPent RGB-D RL tools."""
 
     cameras = CAMERAS["robouniverse"]
-    native_joint_actions = True
-    rgb_only_segmentation = True
+    defer_unrecorded_capture = True
+    native_joint_actions = False
+    rgb_only_segmentation = False
 
     @staticmethod
     def render_system_prompt(variables: Mapping[str, object]) -> str:
-        """Describe the active control space and the episode verifier."""
-        prompts_dir = Path(__file__).parent.parent / "prompts"
-        contract = (prompts_dir / "robouniverse_general.md").read_text()
-        native_joints = bool(variables.get("native_joint_actions", True))
-        if native_joints:
-            ticks = variables.get("joint_target_ticks", 1)
-            timing = (
-                "Each item advances one native control tick."
-                if ticks == 1
-                else f"Each item holds its target for up to {ticks} native ticks. "
-                "If tracking stops short, inspect the reported joint residual before moving again."
-            )
-            controls = (
-                "Use set_joint_positions with every joint in the listed order. "
-                "Follow joint_units (rad or m) and the action limits in the initial state. "
-                f"{timing}"
-            )
-        else:
-            controls = (
-                "All model-visible positions use the general frame in metres "
-                "(+x forward, +y toward the robot's left, +z up). "
-                "Use move_to with absolute grasp TCP xyz and absolute fixed-axis XYZ "
-                "orientation_rpy=[roll,pitch,yaw] in radians (tool +x is jaw closing axis, "
-                "+z is approach axis; omitted xyz or orientation_rpy holds the measured value). "
-                "Use set_gripper with opening 0 closed to 1 open. "
-                "On a two-arm task name left or right to select the arm."
-            )
-            include_cheatsheet = variables.get("include_orientation_cheatsheet")
-            if include_cheatsheet is None or bool(include_cheatsheet):
-                cheatsheet = (prompts_dir / "orientation_cheatsheet.md").read_text().strip()
-                controls = f"{controls}\n\n{cheatsheet}"
-        if variables.get("confirm_finish"):
-            controls += (
-                "\n\nYour first finish returns a fresh overview. Inspect it and either "
-                "continue moving or call finish again to submit the observed state."
-            )
-        prompt = contract.replace("{motion_contract}", controls).strip()
-        if not variables.get("reasoning", True):
-            from robots.rl.toolkit import _REASONING_GUIDANCE
+        """Fallback prompt renderer for uncalibrated native-joint episodes."""
+        from robots.rl.toolkit import _REASONING_GUIDANCE
 
-            prompt = prompt.replace(
-                _REASONING_GUIDANCE,
-                "Call the next tool directly without reasoning or explanatory text.",
-            )
-        limit = variables.get("max_actions_per_call", 4)
-        stop_policy = (
-            "A partial result, error, or terminal verdict stops the remaining items."
-            if native_joints
-            else "A motion partial result, error, or terminal verdict stops the remaining items, "
-            "while set_gripper contact partial (blocked/opening_differs) continues to the next item."
+        ticks = variables.get("joint_target_ticks", 1)
+        timing = (
+            "Each item advances one native control tick."
+            if ticks == 1
+            else f"Each item holds its target for up to {ticks} native ticks. "
+            "If tracking stops short, inspect the reported joint residual before moving again."
         )
-        prompt += (
-            f"\n\nBatch limit: execute_actions accepts 1 to {limit} ordered physical items per call. "
-            "The coordinates block is provided at episode start and whenever frame_version changes. "
-            "Set observe to none (the default), all, or a listed camera. "
-            f"Read each measured outcome and final_state. {stop_policy} "
-            "If older images are removed from the conversation, request a fresh view."
+        limit = variables.get("max_actions_per_call", 4)
+        reasoning = (
+            _REASONING_GUIDANCE
+            if variables.get("reasoning", True)
+            else "Call the next tool directly without reasoning or explanatory text."
         )
         return (
-            prompt
-            if native_joints
-            else CENTIMETERS.description(prompt, strip_examples=False)
+            "Control the robot for the current RoboUniverse task. Use one conversation and "
+            "exactly one tool call per reply. Only executed actions advance the simulator.\n\n"
+            "Use the opening images to plan your first action. The external camera gives a "
+            "fixed overview and the wrist camera follows its arm. Use observe on an action "
+            "batch for a fresh view or view_env to inspect without moving.\n\n"
+            "Use set_joint_positions with every joint in the listed order. Follow joint_units "
+            f"(rad or m) and the action limits in the initial state. {timing}\n\n"
+            f"{reasoning} The episode ends automatically as soon as native task success is "
+            "satisfied (or when the step/turn budget expires).\n\n"
+            f"Batch limit: execute_actions accepts 1 to {limit} ordered physical items per call. "
+            "Set observe to none (the default), all, or a listed camera. "
+            "Read each measured outcome and final_state. A partial result, error, or terminal "
+            "verdict stops the remaining items."
         )
 
     @classmethod
     def tool_profile(
         cls, toolkit: RLToolkit | None, perception: RoboUniverseRLPrimitives | None
     ) -> tuple[Tool, tuple[tuple[str, ...], ...]]:
-        """Select the batch and RGB cameras exposed by this case."""
-        calibration = None if perception is None else perception.kinematics
+        """Select the batch and RGB-D cameras exposed by this case."""
+        if perception is None:
+            return ActionBatch(toolkit).execute_actions, (
+                cls.cameras,
+                cls.cameras,
+                cls.cameras,
+            )
+        calibration = perception.kinematics
+        segmentation_cameras = cls.cameras if perception._sam3 is not None else ()
         if calibration is None:
             batch = JointActionBatch(toolkit).execute_actions
-            if perception is not None:
-                schema = batch.input_schema
-                positions = schema["$defs"]["JointPositionsAction"]["properties"][
-                    "positions"
-                ]
-                positions.update(
-                    minItems=perception.joint_count, maxItems=perception.joint_count
-                )
-                batch = replace(batch, _input_schema=schema)
-        elif len(calibration.arms) == 2:
+            schema = batch.input_schema
+            positions = schema["$defs"]["JointPositionsAction"]["properties"][
+                "positions"
+            ]
+            positions.update(
+                minItems=perception.joint_count, maxItems=perception.joint_count
+            )
+            batch = replace(batch, _input_schema=schema)
+            depth_cameras = cls.cameras if perception._has_rgbd() else ()
+            return batch, (cls.cameras, segmentation_cameras, depth_cameras)
+        if len(calibration.arms) == 2:
             batch = DualArmBatch(toolkit).execute_actions
             batch = replace(
                 batch,
@@ -175,12 +151,7 @@ class RoboUniverseRLPrimitives(RecordedPerception):
             )
         else:
             batch = ActionBatch(toolkit).execute_actions
-        segmentation_cameras = (
-            cls.cameras
-            if perception is not None and perception._sam3 is not None
-            else ()
-        )
-        return batch, (cls.cameras, segmentation_cameras, ())
+        return batch, (cls.cameras, segmentation_cameras, cls.cameras)
 
     def __init__(
         self,
@@ -215,15 +186,15 @@ class RoboUniverseRLPrimitives(RecordedPerception):
             raise ValueError("confirm_finish must be a boolean")
         self.joint_target_ticks = joint_target_ticks
         self.confirm_finish = confirm_finish
-        self._confirmation_sent = False
         self.display_size = image_size
-        self._joint_count = _JOINT_COUNTS[meta["robot"]]
+        min_joints = _MIN_JOINT_COUNTS[meta["robot"]]
         self._joint_names = list(meta["joint_names"])
         self._joint_units = list(meta["joint_units"])
+        self._joint_count = len(self._joint_names)
         self._lower = np.asarray(meta["action_lower"], dtype=np.float64)
         self._upper = np.asarray(meta["action_upper"], dtype=np.float64)
         if (
-            len(self._joint_names) != self._joint_count
+            self._joint_count < min_joints
             or len(self._joint_units) != self._joint_count
             or self._lower.shape != (self._joint_count,)
             or self._upper.shape != self._lower.shape
@@ -239,12 +210,15 @@ class RoboUniverseRLPrimitives(RecordedPerception):
             self._joint_tolerances = np.asarray(
                 [tolerances[unit] for unit in self._joint_units]
             )
+        self._rgbd_cache: tuple[int, dict[str, dict[str, Any]]] | None = None
         self._obs = env.get_obs()
         self._accept_observation(self._obs, expected_step=0)
         self.kinematics = self._load_calibration(meta, self._q)
         self.native_joint_actions = self.kinematics is None
+        self.rgb_only_segmentation = self.kinematics is None and not self._has_rgbd()
         if self.kinematics is not None:
             self.coordinates = self.kinematics.frame
+            self._save_artifact("coordinates.json", self.coordinates.metadata(), None)
         self._verdict: str | None = None
         self._truncated = False
         self._save_artifact(
@@ -304,10 +278,29 @@ class RoboUniverseRLPrimitives(RecordedPerception):
         return self._coordinates_metadata()
 
     def episode_options(self) -> dict[str, Any]:
-        return {
-            "joint_target_ticks": self.joint_target_ticks,
-            "confirm_finish": self.confirm_finish,
-        }
+        if self.kinematics is None:
+            return {"joint_target_ticks": self.joint_target_ticks}
+        return {}
+
+    def jaw_mm(self) -> float | dict[str, float] | None:
+        """Return physical inner jaw clearance in millimetres (float or per-arm dict)."""
+        if self.kinematics is None:
+            return None
+        jaw_fn = getattr(self.kinematics, "jaw_mm", None)
+        if len(self.kinematics.arms) == 1:
+            arm = self.kinematics.arms[0]
+            if callable(jaw_fn):
+                return round(float(jaw_fn(self._q, arm)), 1)
+            return round(float(self.kinematics.opening(self._q, arm)) * 80.0, 1)
+        result: dict[str, float] = {}
+        for arm in self.kinematics.arms:
+            if callable(jaw_fn):
+                result[arm] = round(float(jaw_fn(self._q, arm)), 1)
+            else:
+                result[arm] = round(
+                    float(self.kinematics.opening(self._q, arm)) * 70.0, 1
+                )
+        return result
 
     def _accept_observation(self, obs: dict[str, Any], *, expected_step: int) -> None:
         q = np.asarray(obs["joint_position"], dtype=np.float64)
@@ -330,6 +323,7 @@ class RoboUniverseRLPrimitives(RecordedPerception):
         self._q = q.copy()
         self._obs = obs
         self.env_steps = expected_step
+        self._rgbd_cache = None
 
     def robot_state(self) -> dict[str, Any]:
         result = {
@@ -369,27 +363,60 @@ class RoboUniverseRLPrimitives(RecordedPerception):
     def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
         return self._aspect_display_shape(native_shape)
 
-    def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-        rgb = np.asarray(self._obs["rgb"][camera])
-        return rgb, _EMPTY_WORLD, {"camera": camera, "native_step": self.env_steps}
+    def _fetch_rgbd(self) -> dict[str, dict[str, Any]]:
+        if self._rgbd_cache is not None and self._rgbd_cache[0] == self.env_steps:
+            return self._rgbd_cache[1]
+        rgbd: dict[str, dict[str, Any]] = {}
+        if isinstance(self._obs.get("rgbd"), dict):
+            rgbd = self._obs["rgbd"]
+        else:
+            getter = getattr(self.env, "get_camera_rgbd", None)
+            if callable(getter):
+                rgbd = getter() or {}
+        self._rgbd_cache = (self.env_steps, rgbd)
+        return rgbd
 
-    def _frame_metadata(self, step: int, camera: str) -> dict[str, Any]:
-        return {"camera": camera, "step": step, "observation_step": step}
+    def _has_rgbd(self) -> bool:
+        try:
+            rgbd = self._fetch_rgbd()
+        except Exception:
+            return False
+        return all(camera in rgbd for camera in self.cameras)
 
-    def record_observation(
+    def capture_all(
         self,
-        *,
-        command: dict[str, Any] | None = None,
-        result: dict[str, Any] | None = None,
-        elapsed_s: float | None = None,
-    ) -> StepRecord | None:
-        """Record the state and retain the latest view during unrecorded rollouts."""
-        rec = super().record_observation(
-            command=command, result=result, elapsed_s=elapsed_s
-        )
-        if not self.record_artifacts and len(self._steps) > 1:
-            self._steps[-2].cameras.clear()
-        return rec
+    ) -> dict[str, tuple[np.ndarray, np.ndarray | None, dict[str, Any]]]:
+        self._fetch_rgbd()
+        return {camera: self.capture(camera) for camera in self.cameras}
+
+    def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        if camera not in self.cameras:
+            raise ValueError(f"available cameras: {self.cameras}")
+        rgb = np.asarray(self._obs["rgb"][camera]).copy()
+        rgbd = self._fetch_rgbd().get(camera)
+        if rgbd is not None and rgbd.get("depth_m") is not None:
+            depth = np.asarray(rgbd["depth_m"], dtype=np.float32)
+            if depth.ndim == 3:
+                depth = depth[..., 0]
+            depth_m = np.where(
+                np.isfinite(depth) & (depth > 0.0), depth, np.nan
+            ).astype(np.float32)
+            calibration: dict[str, Any] = {
+                "intrinsic_K": np.asarray(
+                    rgbd["intrinsic_K"], dtype=np.float64
+                ).tolist(),
+                "camera_to_world": np.asarray(
+                    rgbd["camera_to_world"], dtype=np.float64
+                ).tolist(),
+                "camera_axes": "USD +X right, +Y up, -Z forward",
+                "raw_point_map_frame": "sim_world",
+                "raw_point_map_unit": "m",
+                "env_steps": self.env_steps,
+            }
+            if self.kinematics is not None:
+                calibration["coordinates"] = self.coordinates.metadata()
+            return rgb, depth_m, calibration
+        return rgb, _EMPTY_WORLD, {"camera": camera, "native_step": self.env_steps}
 
     def validate_joint_positions(
         self, positions: list[float] | np.ndarray
@@ -401,6 +428,29 @@ class RoboUniverseRLPrimitives(RecordedPerception):
         if np.any(target < self._lower) or np.any(target > self._upper):
             raise ValueError("Joint target outside the current case's action limits")
         return target
+
+    def after_action_batch(self) -> None:
+        """Fast-probe native verifier after execute_actions and confirm official success."""
+        if self.ended or self.env_steps <= 0:
+            return
+        probe_fn = getattr(self.env, "probe_success", None)
+        if not callable(probe_fn):
+            return
+        self._check_cancelled()
+        try:
+            confirmed = bool(probe_fn())
+        except Exception as exc:
+            logger.warning("RoboUniverse fast success probe skipped: %s", exc)
+            return
+        if confirmed:
+            self._verdict = "success"
+            self._truncated = False
+            if self._steps:
+                self._steps[-1].terminated = True
+                self._steps[-1].state["terminated"] = True
+            self._save_artifact(
+                "robouniverse_verdict.json", self._terminal_data(), None
+            )
 
     def _grade(self, *, capped: bool) -> None:
         if self.ended:
@@ -433,26 +483,6 @@ class RoboUniverseRLPrimitives(RecordedPerception):
             "truncated": self._truncated,
             "env_steps": self.env_steps,
         }
-
-    @tool
-    def finish(self) -> ToolResult:
-        """End this attempt and run its official final-state verifier once."""
-        if self.confirm_finish and not self._confirmation_sent and not self.ended:
-            overview = self.view_env(camera="external")
-            if overview.is_error:
-                return overview
-            self._confirmation_sent = True
-            overview.data.update(
-                status="confirmation_required",
-                native_step=self.env_steps,
-                instruction=(
-                    "Check this overview against the requested final conditions. "
-                    "Continue acting if a condition is unmet, or call finish again "
-                    "to run the official verifier."
-                ),
-            )
-            return overview
-        return self.finish_now()
 
     def finish_now(self) -> ToolResult:
         """Grade the current state once, including at the evaluator's request limit."""
@@ -581,15 +611,91 @@ class RoboUniverseRLPrimitives(RecordedPerception):
                 result.update(status="partial", reason=str(exc))
             else:
                 start_step = self.env_steps
+                total_waypoints = len(targets)
                 for index, (xyz_i, rpy_i, target) in enumerate(targets, start=1):
-                    result = self._drive(
-                        target, lambda: residual(xyz_i, rpy_i).within_tolerance
+                    is_final = index == total_waypoints
+                    if not is_final:
+                        wp_start_err = residual(xyz_i, rpy_i).position_error_m
+                        wp_start_q = self._q.copy()
+                        wp_steps = 0
+                        stalled_ticks = 0
+                        prev_q = self._q.copy()
+                        while wp_steps < 25 and not self.ended:
+                            cur_res = residual(xyz_i, rpy_i)
+                            if (
+                                cur_res.position_error_m <= 0.020
+                                and cur_res.rotation_error_rad <= 0.12
+                            ):
+                                break
+                            self._step_target(target)
+                            wp_steps += 1
+                            if float(np.max(np.abs(self._q - prev_q))) < 1e-4:
+                                stalled_ticks += 1
+                            else:
+                                stalled_ticks = 0
+                            prev_q = self._q.copy()
+                            # Transit smoothly past moving via-points after 4 ticks if making clear progress
+                            if wp_steps >= 4 and stalled_ticks == 0:
+                                cur_res = residual(xyz_i, rpy_i)
+                                if (
+                                    cur_res.position_error_m <= 0.035
+                                    or cur_res.position_error_m < wp_start_err - 0.005
+                                ):
+                                    break
+                        moved_q = float(np.max(np.abs(self._q - wp_start_q)))
+                        cur_res = residual(xyz_i, rpy_i)
+                        if (
+                            not self.ended
+                            and moved_q < 1e-3
+                            and cur_res.position_error_m > 0.020
+                        ):
+                            result = {
+                                "status": "partial",
+                                "reason": "target_unreached",
+                                "env_steps_consumed": wp_steps,
+                            }
+                            break
+                        if self.ended:
+                            result = {
+                                "status": "partial",
+                                "reason": "episode_ended",
+                                "env_steps_consumed": wp_steps,
+                            }
+                            break
+                        continue
+
+                    # Final waypoint: drive with bounded joint-sag integral trim once velocity settles
+                    arm_indices = (
+                        self.kinematics._arm(arm).indices
+                        if hasattr(self.kinematics, "_arm")
+                        else None
                     )
-                    if result["status"] != "reached":
-                        break
-                    if self.ended and index < len(targets):
-                        result.update(status="partial", reason="episode_ended")
-                        break
+                    bias = np.zeros_like(target)
+                    prev_q = self._q.copy()
+                    settled_count = 0
+                    for _ in range(25):
+                        if self.ended or residual(xyz_i, rpy_i).within_tolerance:
+                            break
+                        cmd = np.clip(target + bias, self._lower, self._upper)
+                        self._step_target(cmd)
+                        dq = float(np.max(np.abs(self._q - prev_q)))
+                        prev_q = self._q.copy()
+                        if arm_indices is not None and dq < 0.004:
+                            settled_count += 1
+                            if settled_count >= 2:
+                                err_q = target[arm_indices] - self._q[arm_indices]
+                                bias[arm_indices] = np.clip(
+                                    bias[arm_indices] + 0.45 * err_q, -0.12, 0.12
+                                )
+                    if residual(xyz_i, rpy_i).within_tolerance:
+                        result = {"status": "reached"}
+                    else:
+                        result = {
+                            "status": "partial",
+                            "reason": "episode_ended"
+                            if self.ended
+                            else "target_unreached",
+                        }
                 measured = residual(goal_xyz, goal_rpy)
                 result["env_steps_consumed"] = self.env_steps - start_step
         result.update(

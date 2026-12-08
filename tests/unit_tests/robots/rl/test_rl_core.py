@@ -1434,14 +1434,6 @@ def test_no_finish_tool_and_ironclad_completion_prompt_across_all_envs():
                 tool.name for tool in episode_tools(None, env_name)
             ] == painting_names
             continue
-        if env_name == "robouniverse":
-            tool_names = {
-                t["function"]["name"]
-                for t in openai_tool_schemas(episode_tools(None, env_name))
-            }
-            assert tool_names == {"view_env", "execute_actions", "finish"}
-            assert "Call finish" in sys_prompt
-            continue
         assert "A final reply ends an unfinished task." not in sys_prompt
         assert "NEVER stop calling tools" in sys_prompt
         assert "has NOT yet met the native success criteria" in sys_prompt
@@ -1659,13 +1651,6 @@ def test_prompt_optimizations_and_deduplication_across_all_envs():
             no_reasoning, _ = render_prompts(env_name, reasoning=False)
             assert "Call the next tool directly" in no_reasoning
             assert "Action interface:" not in sys_prompt
-            continue
-        if env_name == "robouniverse":
-            assert "set_joint_positions" in sys_prompt
-            assert "joint_units" in sys_prompt
-            assert "Keep thinking concise and act-then-observe." in sys_prompt
-            sys_no_reason, _ = render_prompts(env_name, reasoning=False)
-            assert "Call the next tool directly" in sys_no_reason
             continue
         # P0: anti-truncation constraint against lengthy derivations
         assert "Keep thinking concise and act-then-observe." in sys_prompt

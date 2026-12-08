@@ -242,3 +242,44 @@ def test_waypoint_plan_rejects_a_joint_branch_jump(tmp_path, monkeypatch):
     xyz, rpy = model.pose(current)
     with pytest.raises(ValueError, match="discontinuous joint change"):
         model.waypoints(current, None, xyz + [0.03, 0, 0], rpy)
+
+
+def test_from_default_auto_infers_forward_for_opposed_agilex_mounts_and_jaw_mm(
+    tmp_path,
+):
+    path, _, meta = _fixture(tmp_path)
+    urdf = path.with_name("model.urdf")
+    urdf.write_text(urdf.read_text().replace('"link0"', '"arm_base"'))
+    meta["joint_names"] = [
+        f"{side}_joint{i}" for side in ("left", "right") for i in range(1, 9)
+    ]
+    meta["case"] = "agx8000__unpinned_opposed_case"
+    meta["piper_urdf"] = str(urdf)
+    # Build live measured mounts with opposed yaws (0 and pi) at x=-0.45 and x=+0.45:
+    # At q=0, link6 tip in fixture chain has local offset 0.3 z + (0.26+0.22+0.08+0.08) x = [0.64, 0, 0.3]
+    meta["robot_mounts"] = {
+        "left": {
+            "mount_xyz_m": [-0.45, -0.10, 0.72],
+            "mount_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+            "tip_xyz_m": [-0.45 + 0.64, -0.10, 0.72 + 0.30],
+            "tip_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+        },
+        "right": {
+            "mount_xyz_m": [0.45, -0.10, 0.72],
+            "mount_quat_wxyz": [0.0, 0.0, 0.0, 1.0],
+            "tip_xyz_m": [0.45 - 0.64, -0.10, 0.72 + 0.30],
+            "tip_quat_wxyz": [0.0, 0.0, 0.0, 1.0],
+        },
+    }
+    q = np.zeros(16)
+    q[6:8] = [0.02, -0.02]
+    q[14:16] = [0.035, -0.035]
+    model = RoboUniverseKinematics.from_default(meta, q)
+    assert model is not None
+    np.testing.assert_allclose(model.frame.origin, [0.0, -0.10, 0.72])
+    # +X points forward (+Y_world), +Y points toward left arm (-X_world), +Z points up (+Z_world)
+    np.testing.assert_allclose(model.frame.rotation[:, 0], [0.0, 1.0, 0.0], atol=1e-9)
+    np.testing.assert_allclose(model.frame.rotation[:, 1], [-1.0, 0.0, 0.0], atol=1e-9)
+    np.testing.assert_allclose(model.frame.rotation[:, 2], [0.0, 0.0, 1.0], atol=1e-9)
+    assert model.jaw_mm(q, "left") == pytest.approx(40.0)
+    assert model.jaw_mm(q, "right") == pytest.approx(70.0)
