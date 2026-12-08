@@ -260,28 +260,104 @@ def _mounting_frame(arms: dict[str, _Arm], forward_in_world: Any) -> Coordinates
     return Coordinates(origin, basis, tcp="calibrated_grasp_tcp")
 
 
-def _infer_dual_arm_forward(mounts: Mapping[str, Any]) -> list[float]:
-    """Infer a horizontal general-frame +X direction for nonparallel dual-arm mounts."""
+def _workspace_horizontal_delta(
+    mounts: Mapping[str, Any],
+    origin: np.ndarray,
+    meta: Mapping[str, Any] | None = None,
+) -> np.ndarray | None:
+    """Resolve horizontal vector from dual-arm mount midpoint to scene workspace."""
+    candidates: list[Any] = []
+    if meta is not None and meta.get("workspace_xyz_m") is not None:
+        candidates.append(meta["workspace_xyz_m"])
+    for side in ("left", "right"):
+        arm_mount = mounts.get(side)
+        if (
+            isinstance(arm_mount, Mapping)
+            and arm_mount.get("workspace_xyz_m") is not None
+        ):
+            candidates.append(arm_mount["workspace_xyz_m"])
+            break
+    for raw in candidates:
+        try:
+            ws = _vector(raw, 3, "workspace xyz")
+        except ValueError:
+            continue
+        delta = ws - origin
+        delta[2] = 0.0
+        if float(np.linalg.norm(delta)) >= 0.06:
+            return delta
+    # Fallback: measured initial wrist tip midpoint when both tips are available.
+    left_tip = (
+        mounts.get("left", {}).get("tip_xyz_m")
+        if isinstance(mounts.get("left"), Mapping)
+        else None
+    )
+    right_tip = (
+        mounts.get("right", {}).get("tip_xyz_m")
+        if isinstance(mounts.get("right"), Mapping)
+        else None
+    )
+    if left_tip is not None and right_tip is not None:
+        try:
+            tip_mid = 0.5 * (
+                _vector(left_tip, 3, "left tip") + _vector(right_tip, 3, "right tip")
+            )
+            delta = tip_mid - origin
+            delta[2] = 0.0
+            if float(np.linalg.norm(delta)) >= 0.08:
+                return delta
+        except ValueError:
+            pass
+    return None
+
+
+def _infer_dual_arm_forward(
+    mounts: Mapping[str, Any], meta: Mapping[str, Any] | None = None
+) -> list[float] | None:
+    """Infer a horizontal general-frame +X direction toward the workspace for dual-arm mounts."""
     rot_l = _rotation(mounts["left"]["mount_quat_wxyz"], "left mount orientation")
     rot_r = _rotation(mounts["right"]["mount_quat_wxyz"], "right mount orientation")
     f_l = _horizontal_forward(rot_l.apply([1.0, 0.0, 0.0]))
     f_r = _horizontal_forward(rot_r.apply([1.0, 0.0, 0.0]))
+    p_l = _vector(mounts["left"]["mount_xyz_m"], 3, "left mount xyz")
+    p_r = _vector(mounts["right"]["mount_xyz_m"], 3, "right mount xyz")
+    origin = 0.5 * (p_l + p_r)
+    lateral = p_l - p_r
+    lateral[2] = 0.0
+    lat_norm = float(np.linalg.norm(lateral))
+    u_lat = lateral / lat_norm if lat_norm >= 1e-6 else None
+    n_pos = None
+    if u_lat is not None:
+        raw_n = np.cross(u_lat, np.array([0.0, 0.0, 1.0]))
+        n_pos = raw_n / np.linalg.norm(raw_n)
+    ws_delta = _workspace_horizontal_delta(mounts, origin, meta)
+
     if float(f_l @ f_r) >= 1.0 - 1e-4:
-        return f_l.tolist()
+        # Normal parallel mounts face perpendicular to the inter-arm baseline.
+        # Only override when arm_base links were left collinear with the baseline
+        # (e.g. yaw=0 along X while joint1=+-pi/2 turns both arms into +-Y workspace).
+        if u_lat is None or abs(float(f_l @ u_lat)) <= 0.75:
+            return None
+        if n_pos is not None and ws_delta is not None:
+            proj = float(ws_delta @ n_pos)
+            if abs(proj) > 0.06 and abs(proj) > abs(float(ws_delta @ f_l)):
+                return ((-n_pos) if proj < 0.0 else n_pos).tolist()
+        return None
+
     bisect = f_l + f_r
     bisect[2] = 0.0
     bisect_norm = float(np.linalg.norm(bisect))
     if bisect_norm >= 0.35:
-        return (bisect / bisect_norm).tolist()
-    p_l = _vector(mounts["left"]["mount_xyz_m"], 3, "left mount xyz")
-    p_r = _vector(mounts["right"]["mount_xyz_m"], 3, "right mount xyz")
-    lateral = p_l - p_r
-    lateral[2] = 0.0
-    lat_norm = float(np.linalg.norm(lateral))
-    if lat_norm >= 1e-6:
-        u_lat = lateral / lat_norm
-        forward = np.cross(u_lat, np.array([0.0, 0.0, 1.0]))
-        return (forward / np.linalg.norm(forward)).tolist()
+        u_bisect = bisect / bisect_norm
+        if u_lat is None or abs(float(u_bisect @ u_lat)) <= 0.75:
+            if ws_delta is not None and float(ws_delta @ u_bisect) < -0.10:
+                return (-u_bisect).tolist()
+            return u_bisect.tolist()
+
+    if n_pos is not None:
+        if ws_delta is not None and float(ws_delta @ n_pos) < -0.08:
+            return (-n_pos).tolist()
+        return n_pos.tolist()
     return f_l.tolist()
 
 
@@ -305,11 +381,20 @@ def _default_config(
                 raise KeyError("panda_finger_joint1")
             offset, rotation = [-2e-6, 0.0, 0.103136], _FRANKA_TCP_QUAT
         else:
-            urdf = Path(meta["piper_urdf"])
-            base, tip = "arm_base", "link6"
+            arm_mount = mounts[arm]
+            is_piper_x = isinstance(arm_mount, Mapping) and (
+                arm_mount.get("base_link") == "base_link"
+                or arm_mount.get("tip_link") == "Link6"
+            )
+            if is_piper_x:
+                urdf = Path(meta.get("piper_x_urdf") or (_MODELS / "piper_x_arm.urdf"))
+                base, tip = "base_link", "Link6"
+            else:
+                urdf = Path(meta["piper_urdf"])
+                base, tip = "arm_base", "link6"
             joints = [f"{arm}_joint{i}" for i in range(1, 7)]
             fingers = [f"{arm}_joint7", f"{arm}_joint8"]
-            # Both Piper finger slides are parallel to link6 X. The fingers' fixed origin is along link6 +Z.
+            # Both Piper and Piper-X finger slides are parallel to link6/Link6 X along +Z.
             offset, rotation = [0.0, 0.0, 0.18], [1, 0, 0, 0]
         open_targets = []
         for finger in fingers:
@@ -456,7 +541,7 @@ class RoboUniverseKinematics:
                     and meta.get("robot") == "agilex"
                     and {"left", "right"} <= set(mounts)
                 ):
-                    resolved_forward = _infer_dual_arm_forward(mounts)
+                    resolved_forward = _infer_dual_arm_forward(mounts, meta=meta)
                 config = _default_config(meta, mounts, resolved_forward)
                 model = cls.from_config(config, meta, allow_auxiliary_joints=True)
                 if measured:
@@ -550,21 +635,38 @@ class RoboUniverseKinematics:
         def objective(joints: np.ndarray) -> np.ndarray:
             return np.r_[error(joints), _POSTURE_WEIGHT * (joints - current)]
 
-        def solve(seed: np.ndarray) -> tuple[np.ndarray, PoseResidual]:
-            result = least_squares(objective, seed, bounds=(lower, upper), max_nfev=100)
+        def solve(
+            seed: np.ndarray, lo: np.ndarray, hi: np.ndarray
+        ) -> tuple[np.ndarray, PoseResidual]:
+            result = least_squares(
+                objective, np.clip(seed, lo, hi), bounds=(lo, hi), max_nfev=220
+            )
             pose_error = result.fun[:6]
             return result.x, PoseResidual(
                 float(np.linalg.norm(pose_error[:3])),
                 float(np.linalg.norm(pose_error[3:]) / _ROTATION_WEIGHT_M_PER_RAD),
             )
 
-        joints, residual = solve(np.clip(current, lower, upper))
+        # Search inside the single-waypoint joint continuity box first to avoid
+        # unnecessary +-pi spherical-wrist branch flips near joint5 ~= 0.
+        local_lo = np.maximum(lower, current - _WAYPOINT_JOINT_LIMIT)
+        local_hi = np.minimum(upper, current + _WAYPOINT_JOINT_LIMIT)
+        local_residual = PoseResidual(np.inf, np.inf)
+        if np.all(local_lo < local_hi):
+            joints, local_residual = solve(current, local_lo, local_hi)
+            if local_residual.within_tolerance:
+                target = native.copy()
+                target[model.indices] = joints
+                return target
+
+        joints, residual = solve(current, lower, upper)
+        best_residual = min(local_residual, residual, key=lambda item: item.normalized)
         if not residual.within_tolerance:
             # A bounded retry from the limit midpoint can escape a local minimum.
-            joints, fallback = solve((lower + upper) / 2)
+            joints, fallback = solve((lower + upper) / 2, lower, upper)
             if not fallback.within_tolerance:
                 raise NoIKSolution(
-                    min(residual, fallback, key=lambda item: item.normalized)
+                    min(best_residual, fallback, key=lambda item: item.normalized)
                 )
         target = native.copy()
         target[model.indices] = joints

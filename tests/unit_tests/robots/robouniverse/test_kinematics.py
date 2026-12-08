@@ -283,3 +283,147 @@ def test_from_default_auto_infers_forward_for_opposed_agilex_mounts_and_jaw_mm(
     np.testing.assert_allclose(model.frame.rotation[:, 2], [0.0, 0.0, 1.0], atol=1e-9)
     assert model.jaw_mm(q, "left") == pytest.approx(40.0)
     assert model.jaw_mm(q, "right") == pytest.approx(70.0)
+
+
+def test_from_default_disambiguates_workspace_for_rear_opposed_and_baseline_parallel_mounts(
+    tmp_path,
+):
+    path, _, meta = _fixture(tmp_path)
+    urdf = path.with_name("model.urdf")
+    urdf.write_text(urdf.read_text().replace('"link0"', '"arm_base"'))
+    meta["joint_names"] = [
+        f"{side}_joint{i}" for side in ("left", "right") for i in range(1, 9)
+    ]
+    meta["piper_urdf"] = str(urdf)
+    q = np.zeros(16)
+
+    # 1. Rear-mounted opposed arms at y=+0.20 facing inward across a workspace at y=-0.05:
+    # +X must point toward the workspace ([0, -1, 0]), not backwards ([0, +1, 0]).
+    meta_rear = {
+        **meta,
+        "case": "agx8000__rear_opposed_case",
+        "robot_mounts": {
+            "left": {
+                "mount_xyz_m": [-0.45, 0.20, 0.72],
+                "mount_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "tip_xyz_m": [-0.45 + 0.64, 0.20, 0.72 + 0.30],
+                "tip_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "workspace_xyz_m": [0.0, -0.05, 0.72],
+            },
+            "right": {
+                "mount_xyz_m": [0.45, 0.20, 0.72],
+                "mount_quat_wxyz": [0.0, 0.0, 0.0, 1.0],
+                "tip_xyz_m": [0.45 - 0.64, 0.20, 0.72 + 0.30],
+                "tip_quat_wxyz": [0.0, 0.0, 0.0, 1.0],
+                "workspace_xyz_m": [0.0, -0.05, 0.72],
+            },
+        },
+    }
+    rear_model = RoboUniverseKinematics.from_default(meta_rear, q)
+    assert rear_model is not None
+    np.testing.assert_allclose(
+        rear_model.frame.rotation[:, 0], [0.0, -1.0, 0.0], atol=1e-9
+    )
+    assert rear_model.frame.points(np.array([0.0, -0.05, 0.72]))[0] == pytest.approx(
+        0.25
+    )
+
+    # 2. Parallel identity arm_base mounts aligned along the X baseline with workspace at +Y:
+    # +X must point toward the +Y workspace ([0, +1, 0]) instead of sideways along X ([1, 0, 0]).
+    meta_collinear = {
+        **meta,
+        "case": "agx8000__collinear_parallel_case",
+        "robot_mounts": {
+            "left": {
+                "mount_xyz_m": [-0.31, -0.30, 0.0],
+                "mount_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "tip_xyz_m": [-0.31 + 0.64, -0.30, 0.30],
+                "tip_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "workspace_xyz_m": [0.0, 0.0, 0.0],
+            },
+            "right": {
+                "mount_xyz_m": [0.31, -0.30, 0.0],
+                "mount_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "tip_xyz_m": [0.31 + 0.64, -0.30, 0.30],
+                "tip_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "workspace_xyz_m": [0.0, 0.0, 0.0],
+            },
+        },
+    }
+    col_model = RoboUniverseKinematics.from_default(meta_collinear, q)
+    assert col_model is not None
+    np.testing.assert_allclose(
+        col_model.frame.rotation[:, 0], [0.0, 1.0, 0.0], atol=1e-9
+    )
+    np.testing.assert_allclose(
+        col_model.frame.rotation[:, 1], [-1.0, 0.0, 0.0], atol=1e-9
+    )
+
+
+def test_from_default_supports_piper_x_dual_arm_mounts(tmp_path):
+    _, _, meta = _fixture(tmp_path)
+    meta["joint_names"] = [
+        f"{side}_joint{i}" for side in ("left", "right") for i in range(1, 9)
+    ]
+    meta["action_lower"] = [
+        -2.618,
+        0.0,
+        -2.9671,
+        -1.57,
+        -1.57,
+        -3.14,
+        0.0,
+        -0.05,
+    ] * 2
+    meta["action_upper"] = [
+        2.618,
+        3.14,
+        0.0,
+        1.57,
+        1.57,
+        3.14,
+        0.05,
+        0.0,
+    ] * 2
+    meta["case"] = "agx8000__piper_x_case"
+    # Build expected Link6 pose from built-in piper_x_arm.urdf at q=0 with yaw=+pi/2 mounts
+    yaw_quat = [2**-0.5, 0.0, 0.0, 2**-0.5]
+    seed_mounts = {
+        "left": {
+            "base_link": "base_link",
+            "tip_link": "Link6",
+            "mount_xyz_m": [-0.36, -0.20, 0.725],
+            "mount_quat_wxyz": yaw_quat,
+        },
+        "right": {
+            "base_link": "base_link",
+            "tip_link": "Link6",
+            "mount_xyz_m": [0.40, -0.20, 0.725],
+            "mount_quat_wxyz": yaw_quat,
+        },
+    }
+    from robots.rl.robouniverse.kinematics import _default_config
+
+    ref = RoboUniverseKinematics.from_config(_default_config(meta, seed_mounts), meta)
+    q = np.zeros(16)
+    q[6:8] = [0.045, -0.045]
+    q[14:16] = [0.045, -0.045]
+    for side in ("left", "right"):
+        arm_model = ref._models[side]
+        tcp, grasp_rot = arm_model.fk(np.zeros(6))
+        tip_rot = grasp_rot * arm_model.tcp_rotation.inv()
+        tip_pos = tcp - tip_rot.apply(arm_model.tcp_offset)
+        xyzw = tip_rot.as_quat()
+        seed_mounts[side]["tip_xyz_m"] = tip_pos.tolist()
+        seed_mounts[side]["tip_quat_wxyz"] = [
+            float(xyzw[3]),
+            float(xyzw[0]),
+            float(xyzw[1]),
+            float(xyzw[2]),
+        ]
+    meta["robot_mounts"] = seed_mounts
+    model = RoboUniverseKinematics.from_default(meta, q)
+    assert model is not None
+    np.testing.assert_allclose(model.frame.rotation[:, 0], [0.0, 1.0, 0.0], atol=1e-6)
+    assert model.jaw_mm(q, "left") == pytest.approx(90.0)
+    assert model.jaw_mm(q, "right") == pytest.approx(90.0)

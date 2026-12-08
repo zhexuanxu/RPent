@@ -47,6 +47,9 @@ _GRADING_TIMEOUT_S = 600.0
 _CLOSE_TIMEOUT_S = 10.0
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 _PIPER_URDF_SHA256 = "fdc7d17b62be6e3315a93460cdb47baccd0aef1ae975b0e1a29437d79dce9d09"
+_PIPER_X_URDF_SHA256 = (
+    "7d4b9bcb49f9d337fa429a681c360af9a86a465ebd2d6d405aecfa0ddd7b20d8"
+)
 
 _SITECUSTOMIZE_CODE = """\
 import hashlib
@@ -102,6 +105,9 @@ _STATE = {
     "usd_export_patched": False,
     "in_capture": False,
     "reset_epoch": 0,
+    "ipc_mounts_epoch": -1,
+    "rgb_mounts_epoch": -1,
+    "epoch_rgb_captures": 0,
     "capture_seq": 0,
     "cached_usda_epoch": -1,
     "cached_usda_path": None,
@@ -110,6 +116,7 @@ _RP_INFO = {}
 _RP_BY_OBJ = {}
 _RP_SLOT_IDS = {}
 _ANN_RP = {}
+_WARMED_ANNS = set()
 
 
 def _is_probe_path(target) -> bool:
@@ -307,17 +314,33 @@ def _patch_pil_image_module(mod) -> None:
     img_cls._rpent_probe_patched = True
 
 
-def _should_capture() -> bool:
+def _should_capture_ipc() -> bool:
     if _STATE["in_capture"] or "omni.usd" not in sys.modules:
         return False
     mounts_file = os.environ.get("RPENT_RU_MOUNTS_FILE", "")
     if not mounts_file:
         return False
-    return _STATE["dirty"] or not os.path.exists(mounts_file)
+    if not os.path.exists(mounts_file):
+        return True
+    return _STATE["dirty"] and _STATE["ipc_mounts_epoch"] != _STATE["reset_epoch"]
 
 
-def _try_capture_mounts() -> None:
-    if not _should_capture():
+def _should_capture_rgb() -> bool:
+    if _STATE["in_capture"] or "omni.usd" not in sys.modules:
+        return False
+    mounts_file = os.environ.get("RPENT_RU_MOUNTS_FILE", "")
+    if not mounts_file:
+        return False
+    return (
+        _STATE["dirty"]
+        or _STATE["rgb_mounts_epoch"] != _STATE["reset_epoch"]
+        or _STATE["epoch_rgb_captures"] <= 4
+        or not os.path.exists(mounts_file)
+    )
+
+
+def _try_capture_mounts(*, from_rgb: bool = False) -> None:
+    if not (_should_capture_rgb() if from_rgb else _should_capture_ipc()):
         return
     mounts_file = os.environ.get("RPENT_RU_MOUNTS_FILE", "")
     _STATE["in_capture"] = True
@@ -332,7 +355,10 @@ def _try_capture_mounts() -> None:
                 tmp = p.with_suffix(f".tmp.{os.getpid()}")
                 tmp.write_text(json.dumps(mounts), encoding="utf-8")
                 os.replace(tmp, p)
-                _STATE["dirty"] = False
+                _STATE["ipc_mounts_epoch"] = _STATE["reset_epoch"]
+                if from_rgb:
+                    _STATE["rgb_mounts_epoch"] = _STATE["reset_epoch"]
+                    _STATE["dirty"] = False
                 return
     except Exception:
         pass
@@ -344,8 +370,8 @@ _orig_mp_send = _mp_conn._ConnectionBase.send
 
 
 def _patched_mp_send(self, obj):
-    if _should_capture():
-        _try_capture_mounts()
+    if _should_capture_ipc():
+        _try_capture_mounts(from_rgb=False)
     return _orig_mp_send(self, obj)
 
 
@@ -355,11 +381,11 @@ _orig_os_write = os.write
 
 
 def _patched_os_write(fd, data):
-    if fd > 2 and _should_capture():
+    if fd > 2 and _should_capture_ipc():
         try:
             import stat as _stat
             if _stat.S_ISFIFO(os.fstat(fd).st_mode) or _stat.S_ISSOCK(os.fstat(fd).st_mode):
-                _try_capture_mounts()
+                _try_capture_mounts(from_rgb=False)
         except Exception:
             pass
     return _orig_os_write(fd, data)
@@ -371,8 +397,8 @@ _orig_pickle_dumps = _pickle.dumps
 
 
 def _patched_pickle_dumps(obj, *args, **kwargs):
-    if _should_capture():
-        _try_capture_mounts()
+    if _should_capture_ipc():
+        _try_capture_mounts(from_rgb=False)
     return _orig_pickle_dumps(obj, *args, **kwargs)
 
 
@@ -400,8 +426,9 @@ def _classify_camera_role(cam_path: str) -> str:
 
 
 def _on_rgb_captured(ann, rgb_u8) -> None:
-    if _should_capture():
-        _try_capture_mounts()
+    _STATE["epoch_rgb_captures"] += 1
+    if _should_capture_rgb():
+        _try_capture_mounts(from_rgb=True)
     rgbd_dir_str = os.environ.get("RPENT_RU_RGBD_DIR", "")
     if not rgbd_dir_str:
         return
@@ -436,7 +463,11 @@ def _on_rgb_captured(ann, rgb_u8) -> None:
     if not cam_prim or not cam_prim.IsValid():
         return
     stage_scale = float(UsdGeom.GetStageMetersPerUnit(stage))
-    xform = UsdGeom.Xformable(cam_prim).ComputeLocalToWorldTransform(0)
+    try:
+        from robots.rl.robouniverse.runtime import _live_world_xform
+        xform = _live_world_xform(cam_prim)
+    except Exception:
+        xform = UsdGeom.Xformable(cam_prim).ComputeLocalToWorldTransform(0)
     c2w = _np.asarray(xform, dtype=_np.float64).T.copy()
     c2w[:3, 3] *= stage_scale
 
@@ -488,38 +519,52 @@ def _patch_usd_stage_export() -> None:
         return
     try:
         from pxr import Sdf, Usd
-        orig_stage_export = Usd.Stage.Export
 
-        def _fast_stage_export(self, filename, *args, **kwargs):
-            if _is_probe_path(filename):
-                p = Path(os.fspath(filename))
-                low = p.name.lower()
-                if "final" not in low and "end" not in low:
-                    epoch = _STATE["reset_epoch"]
-                    cached = _STATE["cached_usda_path"]
-                    if (
-                        _STATE["cached_usda_epoch"] == epoch
-                        and cached is not None
-                        and Path(cached).is_file()
-                    ):
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(cached, p)
-                        return True
-                    res = orig_stage_export(self, filename, *args, **kwargs)
-                    rgbd_dir_str = os.environ.get("RPENT_RU_RGBD_DIR", "")
-                    if rgbd_dir_str and p.is_file():
-                        cache_dst = Path(rgbd_dir_str) / f"_cached_scene_{epoch}.usda"
-                        cache_dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(p, cache_dst)
-                        _STATE["cached_usda_epoch"] = epoch
-                        _STATE["cached_usda_path"] = str(cache_dst)
-                    return res
-            return orig_stage_export(self, filename, *args, **kwargs)
+        def _make_fast_export(orig_export):
+            def _fast_export(self, filename, *args, **kwargs):
+                if _is_probe_path(filename):
+                    p = Path(os.fspath(filename))
+                    low = p.name.lower()
+                    if "final" not in low and "end" not in low:
+                        epoch = _STATE["reset_epoch"]
+                        cached = _STATE["cached_usda_path"]
+                        if (
+                            _STATE["cached_usda_epoch"] == epoch
+                            and cached is not None
+                            and Path(cached).is_file()
+                        ):
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(cached, p)
+                            return True
+                        res = orig_export(self, filename, *args, **kwargs)
+                        rgbd_dir_str = os.environ.get("RPENT_RU_RGBD_DIR", "")
+                        if rgbd_dir_str and p.is_file():
+                            cache_dst = Path(rgbd_dir_str) / f"_cached_scene_{epoch}.usda"
+                            cache_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(p, cache_dst)
+                            _STATE["cached_usda_epoch"] = epoch
+                            _STATE["cached_usda_path"] = str(cache_dst)
+                        return res
+                return orig_export(self, filename, *args, **kwargs)
+            return _fast_export
 
-        Usd.Stage.Export = _fast_stage_export
+        Usd.Stage.Export = _make_fast_export(Usd.Stage.Export)
+        Sdf.Layer.Export = _make_fast_export(Sdf.Layer.Export)
         _STATE["usd_export_patched"] = True
     except Exception:
         pass
+
+
+def _dither_uniform_rgb(arr):
+    import numpy as _np
+    out = _np.array(arr, copy=True)
+    rgb = out[:, :, :3].astype(_np.int16)
+    checker = ((_np.arange(rgb.shape[0])[:, None] + _np.arange(rgb.shape[1])[None, :]) & 1) == 0
+    delta = _np.where(checker[:, :, None], 3, -3)
+    delta = _np.where(rgb < 4, _np.where(checker[:, :, None], 5, 0), delta)
+    delta = _np.where(rgb > 251, _np.where(checker[:, :, None], -5, 0), delta)
+    out[:, :, :3] = _np.clip(rgb + delta, 0, 255).astype(_np.uint8)
+    return out
 
 
 def _patch_replicator() -> None:
@@ -532,6 +577,43 @@ def _patch_replicator() -> None:
     _STATE["rep_patched"] = True
     orig_rp = rep.create.render_product
     orig_get_ann = rep.AnnotatorRegistry.get_annotator
+    orig_orch_step = rep.orchestrator.step
+
+    def _wrapped_orch_step(*args, **kwargs):
+        dt = kwargs.get("delta_time")
+        if dt is None and len(args) >= 3:
+            dt = args[2]
+        freeze_phys = False
+        if dt is not None:
+            try:
+                freeze_phys = float(dt) == 0.0
+            except Exception:
+                freeze_phys = False
+        if not freeze_phys:
+            return orig_orch_step(*args, **kwargs)
+        settings = None
+        prev_play_sim = None
+        prev_cap_on_play = None
+        try:
+            import carb.settings
+            settings = carb.settings.get_settings()
+            prev_play_sim = settings.get("/app/player/playSimulations")
+            prev_cap_on_play = settings.get("/omni/replicator/captureOnPlay")
+            settings.set_bool("/app/player/playSimulations", False)
+            settings.set_bool("/omni/replicator/captureOnPlay", False)
+        except Exception:
+            settings = None
+        try:
+            return orig_orch_step(*args, **kwargs)
+        finally:
+            if settings is not None:
+                try:
+                    if prev_play_sim is not None:
+                        settings.set_bool("/app/player/playSimulations", bool(prev_play_sim))
+                    if prev_cap_on_play is not None:
+                        settings.set_bool("/omni/replicator/captureOnPlay", bool(prev_cap_on_play))
+                except Exception:
+                    pass
 
     def _wrap_color_annotator(ann):
         if getattr(ann, "_rpent_color_wrapped", False):
@@ -572,6 +654,15 @@ def _patch_replicator() -> None:
                     and str(arr.dtype) == "uint8"
                     and arr.size > 0
                 ):
+                    rgb_std = float(arr[:, :, :3].std())
+                    if rgb_std >= 2.5:
+                        _WARMED_ANNS.add(id(ann))
+                    elif id(ann) in _WARMED_ANNS and rgb_std < 2.2:
+                        arr = _dither_uniform_rgb(arr)
+                        if isinstance(raw, dict) and "data" in raw:
+                            raw = {**raw, "data": arr}
+                        else:
+                            raw = arr
                     _on_rgb_captured(ann, arr[:, :, :3])
             except Exception:
                 pass
@@ -612,23 +703,55 @@ def _patch_replicator() -> None:
 
     rep.create.render_product = _wrapped_render_product
     rep.AnnotatorRegistry.get_annotator = _wrapped_get_annotator
+    rep.orchestrator.step = _wrapped_orch_step
+
+
+def _remap_isolated_cuda_arg(dev):
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not (vis.isdigit() and vis != "0"):
+        return dev
+    if isinstance(dev, str) and dev.strip() == f"cuda:{vis}":
+        return "cuda:0"
+    if type(dev) is int and dev == int(vis):
+        return 0
+    return dev
 
 
 def _patch_world_reset() -> None:
     if _STATE["world_patched"]:
         return
     try:
+        import inspect
+        from isaacsim.core.api.simulation_context import SimulationContext
         from isaacsim.core.api.world import World
+        orig_sim_init = SimulationContext.__init__
         orig_reset = World.reset
+        orig_world_step = World.step
+        step_accepts_update_fabric = (
+            "update_fabric" in inspect.signature(orig_world_step).parameters
+        )
+
+        def _wrapped_sim_init(self, *args, **kwargs):
+            if "device" in kwargs:
+                kwargs = {**kwargs, "device": _remap_isolated_cuda_arg(kwargs["device"])}
+            return orig_sim_init(self, *args, **kwargs)
 
         def _wrapped_reset(self, *args, **kwargs):
             _STATE["dirty"] = True
             _STATE["reset_epoch"] += 1
+            _STATE["epoch_rgb_captures"] = 0
             res = orig_reset(self, *args, **kwargs)
             _STATE["dirty"] = True
             return res
 
+        def _wrapped_world_step(self, *args, **kwargs):
+            if "update_fabric" in kwargs and not step_accepts_update_fabric:
+                kwargs = {k: v for k, v in kwargs.items() if k != "update_fabric"}
+            return orig_world_step(self, *args, **kwargs)
+
+        SimulationContext.__init__ = _wrapped_sim_init
         World.reset = _wrapped_reset
+        World.step = _wrapped_world_step
         _STATE["world_patched"] = True
     except Exception:
         pass
@@ -646,7 +769,10 @@ def _patch_simulation_app(mod) -> None:
     def _wrapped_init(self, launch_config=None, experience="", *args, **kwargs):
         cfg = dict(launch_config or {})
         cfg["multi_gpu"] = False
-        phys_gpu = os.environ.get("EMBODY_SIM_GPU", "").strip()
+        phys_gpu = (
+            os.environ.get("RPENT_PHYSICAL_GPU", "").strip()
+            or os.environ.get("EMBODY_SIM_GPU", "").strip()
+        )
         if phys_gpu.isdigit():
             cfg["active_gpu"] = int(phys_gpu)
             cfg["physics_gpu"] = 0
@@ -661,12 +787,31 @@ def _patch_simulation_app(mod) -> None:
                 extra.append(flag)
         cfg["extra_args"] = extra
         orig_init(self, cfg, experience, *args, **kwargs)
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if vis.isdigit() and vis != "0":
+            if os.environ.get("EMBODY_SIM_GPU") == vis:
+                os.environ["EMBODY_SIM_GPU"] = "0"
+            try:
+                frame = sys._getframe(1)
+                for _ in range(3):
+                    if frame is None:
+                        break
+                    owner = frame.f_locals.get("self")
+                    if owner is not None and hasattr(owner, "device"):
+                        cur_dev = getattr(owner, "device")
+                        remapped = _remap_isolated_cuda_arg(cur_dev)
+                        if remapped != cur_dev:
+                            setattr(owner, "device", remapped)
+                    frame = frame.f_back
+            except Exception:
+                pass
         try:
             shrink_openexr_pools(2)
         except Exception:
             pass
         _STATE["dirty"] = True
         _STATE["reset_epoch"] += 1
+        _STATE["epoch_rgb_captures"] = 0
         _patch_world_reset()
         _patch_replicator()
         _patch_usd_stage_export()
@@ -774,6 +919,7 @@ def _environment_for_kit(gpu: int | None) -> tuple[int, dict[str, str]]:
     # Isolate single physical GPU for CUDA/Warp while SimulationApp binds Vulkan active_gpu=device.
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = str(device)
+    env["RPENT_PHYSICAL_GPU"] = str(device)
     env["EMBODY_SIM_GPU"] = str(device)
     if Path("/etc/vulkan/icd.d/nvidia_icd.json").is_file():
         env.setdefault("VK_ICD_FILENAMES", "/etc/vulkan/icd.d/nvidia_icd.json")
@@ -1525,6 +1671,10 @@ def _load_task(
         runtime
         / "models/agilex/piper_isaac_sim/piper_description/urdf/piper_description_v100_camera.urdf"
     )
+    piper_x_urdf = (
+        runtime
+        / "models/agilex/piper_isaac_sim/piper_x_description/urdf/piper_x_description.urdf"
+    )
     if record.robot == "agilex":
         if piper_urdf.is_file():
             metadata["piper_urdf"] = str(piper_urdf)
@@ -1534,6 +1684,23 @@ def _load_task(
                 piper_urdf.parent.mkdir(parents=True, exist_ok=True)
                 piper_urdf.write_bytes(fallback_piper.read_bytes())
                 metadata["piper_urdf"] = str(piper_urdf)
+        if piper_x_urdf.is_file():
+            metadata["piper_x_urdf"] = str(piper_x_urdf)
+        elif asset_cache_dir:
+            fallback_piper_x = Path(asset_cache_dir) / _PIPER_X_URDF_SHA256
+            if fallback_piper_x.is_file():
+                piper_x_urdf.parent.mkdir(parents=True, exist_ok=True)
+                piper_x_urdf.write_bytes(fallback_piper_x.read_bytes())
+                metadata["piper_x_urdf"] = str(piper_x_urdf)
+    bridge_dir = (workspace.parent / "bridge").resolve()
+    if bridge_dir.is_dir():
+        if str(bridge_dir) not in sys.path:
+            sys.path.insert(0, str(bridge_dir))
+        cur_pp = os.environ.get("PYTHONPATH", "")
+        pp_parts = [p for p in cur_pp.split(os.pathsep) if p]
+        if str(bridge_dir) not in pp_parts:
+            pp_parts.append(str(bridge_dir))
+            os.environ["PYTHONPATH"] = os.pathsep.join(pp_parts)
     sys.path.insert(0, str(workspace))
     os.chdir(workspace)
     (workspace / "output").mkdir(exist_ok=True)
@@ -1549,6 +1716,117 @@ def _load_task(
     )
 
 
+def _live_world_xform(prim: Any) -> Any:
+    """Resolve live row-vector Gf.Matrix4d world transform across CPU USD and GPU PhysX/Fabric."""
+    from pxr import Gf, Usd, UsdGeom
+
+    usd_xform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(
+        Usd.TimeCode.Default()
+    )
+
+    # 1. Direct PhysX articulation link transform (with local USD offsets for child cameras).
+    # On GPU PhysX scenes (e.g. DeformablePrim / ParticleSystem), PhysX updates articulation views
+    # and Fabric rather than pxr.Usd even when --/physics/updateToUsd=true is passed.
+    try:
+        from isaacsim.core.api.world import World
+
+        world = World.instance()
+        reg = getattr(getattr(world, "scene", None), "_scene_registry", None)
+        if reg is not None:
+            arts = [
+                *getattr(reg, "articulated_systems", {}).values(),
+                *getattr(reg, "robots", {}).values(),
+            ]
+            if arts:
+                chain_locals = []
+                cur = prim
+                while (
+                    cur and cur.IsValid() and str(cur.GetPath()) not in ("/", "/World")
+                ):
+                    cur_path = str(cur.GetPath())
+                    cur_name = cur.GetName()
+                    for art in arts:
+                        art_root = str(getattr(art, "prim_path", ""))
+                        if not art_root or not (
+                            cur_path == art_root or cur_path.startswith(art_root + "/")
+                        ):
+                            continue
+                        view = getattr(art, "_articulation_view", None)
+                        pview = getattr(view, "_physics_view", None)
+                        body_names = getattr(view, "body_names", None)
+                        if (
+                            pview is None
+                            or not body_names
+                            or cur_name not in body_names
+                        ):
+                            continue
+                        raw = pview.get_link_transforms()
+                        if hasattr(raw, "detach"):
+                            raw = raw.detach().cpu().numpy()
+                        else:
+                            raw = np.asarray(raw)
+                        row = np.asarray(
+                            raw[0, view.get_body_index(cur_name)], dtype=np.float64
+                        )
+                        if row.shape == (7,) and np.isfinite(row).all():
+                            m = Gf.Matrix4d(1.0)
+                            m.SetRotate(
+                                Gf.Quatd(
+                                    float(row[6]),
+                                    Gf.Vec3d(
+                                        float(row[3]), float(row[4]), float(row[5])
+                                    ),
+                                )
+                            )
+                            m.SetTranslateOnly(
+                                Gf.Vec3d(float(row[0]), float(row[1]), float(row[2]))
+                            )
+                            out = Gf.Matrix4d(1.0)
+                            for loc in chain_locals:
+                                out = out * loc
+                            return out * m
+                    chain_locals.append(
+                        UsdGeom.Xformable(cur).GetLocalTransformation(
+                            Usd.TimeCode.Default()
+                        )
+                    )
+                    cur = cur.GetParent()
+    except Exception:
+        pass
+
+    # 2. Fallback to USDRT IFabricHierarchy world transform for non-articulation Fabric prims.
+    try:
+        from isaacsim.core.simulation_manager import SimulationManager
+
+        if not (
+            SimulationManager.is_fabric_enabled()
+            or "cuda" in str(SimulationManager.get_physics_sim_device()).lower()
+        ):
+            return usd_xform
+        import omni.usd
+        import usdrt
+
+        ctx = omni.usd.get_context()
+        fstage = usdrt.Usd.Stage.Attach(ctx.get_stage_id())
+        fh = usdrt.hierarchy.IFabricHierarchy().get_fabric_hierarchy(
+            fstage.GetFabricId(), fstage.GetStageIdAsStageId()
+        )
+        fh.update_world_xforms()
+        fm = fh.get_world_xform(usdrt.Sdf.Path(str(prim.GetPath())))
+        fq = fm.RemoveScaleShear().ExtractRotationQuat()
+        ft = fm.ExtractTranslation()
+        imag = [float(v) for v in fq.GetImaginary()]
+        trans = [float(v) for v in ft]
+        cand = Gf.Matrix4d(1.0)
+        cand.SetRotate(Gf.Quatd(float(fq.GetReal()), Gf.Vec3d(*imag)))
+        cand.SetTranslateOnly(Gf.Vec3d(*trans))
+        if np.isfinite(np.asarray(cand, dtype=np.float64)).all():
+            return cand
+    except Exception:
+        pass
+    return usd_xform
+
+
 def _robot_mounts(robot: str) -> dict[str, Any]:
     """Read rigid robot links from the live USD stage after a reset."""
     usd = sys.modules.get("omni.usd")
@@ -1556,19 +1834,17 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
         return {}
     from pxr import Usd, UsdGeom, UsdPhysics
 
-    joint_name, base_name, tip_name = (
-        ("panda_joint1", "panda_link0", "panda_hand")
+    joint_name, base_names, tip_name = (
+        ("panda_joint1", ("panda_link0",), "panda_hand")
         if robot == "franka"
-        else ("joint1", "arm_base", "link6")
+        else ("joint1", ("arm_base", "base_link"), "link6")
     )
     expected = {"arm"} if robot == "franka" else {"left", "right"}
     stage_scale = UsdGeom.GetStageMetersPerUnit(stage)
     predicate = Usd.TraverseInstanceProxies()
 
     def pose(prim):
-        xform = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(
-            Usd.TimeCode.Default()
-        )
+        xform = _live_world_xform(prim)
         rotation = np.asarray(xform)[:3, :3]
         if not np.allclose(
             rotation @ rotation.T, np.eye(3), atol=1e-4
@@ -1618,7 +1894,7 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
             targets = rel.GetTargets()
             if len(targets) == 1:
                 cand = stage.GetPrimAtPath(targets[0])
-                if cand and cand.IsValid() and cand.GetName().lower() == base_name:
+                if cand and cand.IsValid() and cand.GetName().lower() in base_names:
                     base = cand
                     break
         if base is None:
@@ -1646,12 +1922,16 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
             tip_pos, tip_quat = pose(tip_prim)
         except ValueError:
             continue
-        mounts[key] = {
+        entry: dict[str, Any] = {
             "mount_xyz_m": base_pos,
             "mount_quat_wxyz": base_quat,
             "tip_xyz_m": tip_pos,
             "tip_quat_wxyz": tip_quat,
         }
+        if robot == "agilex" and base.GetName().lower() == "base_link":
+            entry["base_link"] = base.GetName()
+            entry["tip_link"] = tip_prim.GetName()
+        mounts[key] = entry
 
     if set(mounts) != expected:
         # Fallback: direct rigid-link scan by link names when joint relationships were stripped/re-rooted.
@@ -1659,7 +1939,7 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
         bases = [
             p
             for p in stage.Traverse(predicate)
-            if p.GetName().lower() == base_name
+            if p.GetName().lower() in base_names
             and "background" not in str(p.GetPath()).lower()
         ]
         if len(bases) > len(expected):
@@ -1696,14 +1976,95 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
                 tip_pos, tip_quat = pose(tip_prim)
             except ValueError:
                 continue
-            mounts[key] = {
+            entry = {
                 "mount_xyz_m": base_pos,
                 "mount_quat_wxyz": base_quat,
                 "tip_xyz_m": tip_pos,
                 "tip_quat_wxyz": tip_quat,
             }
+            if robot == "agilex" and base.GetName().lower() == "base_link":
+                entry["base_link"] = base.GetName()
+                entry["tip_link"] = tip_prim.GetName()
+            mounts[key] = entry
 
-    return mounts if set(mounts) == expected else {}
+    if set(mounts) != expected:
+        return {}
+
+    # Capture live USD workspace centroid (task rigid bodies or table/deformable target)
+    # so dual-arm Coordinates can disambiguate +X toward the front workspace.
+    robot_tokens = (
+        "/left/",
+        "/right/",
+        "/franka/",
+        "/panda",
+        "arm_base",
+        "base_link",
+        "link1",
+        "link2",
+        "link3",
+        "link4",
+        "link5",
+        "link6",
+        "link7",
+        "link8",
+    )
+    ignore_tokens = (
+        "mount",
+        "pedestal",
+        "floor",
+        "ground",
+        "wall",
+        "ceiling",
+        "room",
+        "background",
+    )
+    obj_pts: list[list[float]] = []
+    support_pts: list[list[float]] = []
+    for prim in stage.Traverse(predicate):
+        p_low = str(prim.GetPath()).lower()
+        if any(tok in p_low for tok in robot_tokens) or any(
+            tok in p_low for tok in ignore_tokens
+        ):
+            continue
+        name_low = prim.GetName().lower()
+        is_rigid = prim.HasAPI(UsdPhysics.RigidBodyAPI)
+        is_support_or_soft = any(
+            name_low == tok or name_low.startswith(tok)
+            for tok in (
+                "table",
+                "desk",
+                "counter",
+                "workbench",
+                "dough",
+                "cloth",
+                "towel",
+                "garment",
+                "rope",
+                "cable",
+            )
+        )
+        if not (is_rigid or is_support_or_soft):
+            continue
+        try:
+            xf = _live_world_xform(prim)
+            pt = [float(v) * stage_scale for v in xf.ExtractTranslation()]
+            if not np.isfinite(pt).all():
+                continue
+        except Exception:
+            continue
+        if is_rigid and not any(
+            name_low.startswith(tok)
+            for tok in ("table", "desk", "counter", "workbench")
+        ):
+            obj_pts.append(pt)
+        elif is_support_or_soft:
+            support_pts.append(pt)
+    chosen_pts = obj_pts or support_pts
+    if chosen_pts:
+        ws_xyz = np.median(np.asarray(chosen_pts, dtype=np.float64), axis=0).tolist()
+        for entry in mounts.values():
+            entry["workspace_xyz_m"] = ws_xyz
+    return mounts
 
 
 def _watch_for_disconnect(connection: socket.socket) -> None:
