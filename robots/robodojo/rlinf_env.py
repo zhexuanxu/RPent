@@ -1378,9 +1378,10 @@ class RoboDojoEpisodeRuntime:
         with _suppress_sim_render(env, enabled=not initial):
             if random_mode:
                 from env.seeding import seed_everywhere
+                from utils.cluttered_generator import UnStableError
 
-                seed_everywhere(int(seed))
                 if task_name == "imitate_sorting_sequence" and seed_manager.seed_info:
+                    seed_everywhere(int(seed))
                     heldout_choices = [
                         int(Path(v["scene_layout"]).stem.rsplit("_", 1)[-1])
                         for v in seed_manager.seed_info.values()
@@ -1389,7 +1390,14 @@ class RoboDojoEpisodeRuntime:
                     seed_manager.init_eval()
                     _standard_reset(env, [int(chosen_layout)])
                 else:
-                    _random_reset(env)
+                    for _stab_try in range(8):
+                        seed_everywhere(int(seed) + _stab_try * 100003)
+                        try:
+                            _random_reset(env)
+                            break
+                        except UnStableError:
+                            if _stab_try == 7:
+                                raise
             else:
                 _standard_reset(env, [int(layout)])
         if getattr(env, "interact", False) and hasattr(env, "query_support_arm_traj"):
