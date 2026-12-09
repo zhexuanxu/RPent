@@ -506,7 +506,10 @@ class RoboDojoBackend(WorkerBackend):
         del env
         init_state_id = task.get("init_state_id")
         if init_state_id is None:
-            init_state_id = int(task.get("layout", task.get("seed", 0)))
+            if task.get("random"):
+                init_state_id = int(task.get("seed", 0))
+            else:
+                init_state_id = int(task.get("layout", task.get("seed", 0)))
         return init_state_id
 
 

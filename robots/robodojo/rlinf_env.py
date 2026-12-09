@@ -1357,14 +1357,39 @@ class RoboDojoEpisodeRuntime:
         self._last_finite_motion = None
         env.step_lim = int(max_episode_steps)
         seed_manager = env.seed_manager
-        seed_manager.config["seed"] = int(seed)
-        seed_manager.init_eval()
+        eval_dir_seed = (
+            int(seed) % 3 if (random_mode and int(seed) >= 3) else int(seed)
+        )
+        seed_manager.config["seed"] = eval_dir_seed
+        excluded_layouts = (
+            range(20) if (random_mode and int(seed) >= 10000) else None
+        )
+        seed_manager.init_eval(completed_layout_ids=excluded_layouts)
+        if excluded_layouts is not None and seed_manager.seed_list:
+            seed_manager.seed_info = {
+                new_idx: seed_manager.seed_info[orig_idx]
+                for new_idx, orig_idx in enumerate(seed_manager.seed_list)
+            }
+            seed_manager.seed_list = list(range(len(seed_manager.seed_info)))
+            seed_manager.ed_idx = len(seed_manager.seed_list)
         if getattr(env, "interact", False) or task_name == "imitate_sorting_sequence":
             _bind_sorting_demo(env, seed_manager.eval_seed, graceful_unstable=True)
 
         with _suppress_sim_render(env, enabled=not initial):
             if random_mode:
-                _random_reset(env)
+                from env.seeding import seed_everywhere
+
+                seed_everywhere(int(seed))
+                if task_name == "imitate_sorting_sequence" and seed_manager.seed_info:
+                    heldout_choices = [
+                        int(Path(v["scene_layout"]).stem.rsplit("_", 1)[-1])
+                        for v in seed_manager.seed_info.values()
+                    ]
+                    chosen_layout = heldout_choices[int(seed) % len(heldout_choices)]
+                    seed_manager.init_eval()
+                    _standard_reset(env, [int(chosen_layout)])
+                else:
+                    _random_reset(env)
             else:
                 _standard_reset(env, [int(layout)])
         if getattr(env, "interact", False) and hasattr(env, "query_support_arm_traj"):
