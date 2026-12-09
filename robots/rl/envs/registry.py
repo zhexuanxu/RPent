@@ -514,6 +514,23 @@ class RoboLabBackend(WorkerBackend):
     needs_scratch_dir: bool = True
     supports_multi_slot: bool = True
 
+    def __init__(self) -> None:
+        self._runtime: Any = None
+
+    @property
+    def retained_case(self) -> str | None:
+        return (
+            getattr(self._runtime, "retained_case", None)
+            if self._runtime is not None
+            else None
+        )
+
+    def evict_idle(self) -> None:
+        if self._runtime is not None:
+            evict_fn = getattr(self._runtime, "evict_idle", None)
+            if callable(evict_fn):
+                evict_fn()
+
     def start(self, host: Any, *, scratch_dir: Path | None = None) -> None:
         import inspect
 
@@ -532,7 +549,9 @@ class RoboLabBackend(WorkerBackend):
             kwargs["render_quality"] = getattr(host, "render_quality", "fast")
         if accepts_var_kw or "slots_per_worker" in params:
             kwargs["slots_per_worker"] = int(getattr(host, "slots_per_worker", 1) or 1)
-        host._robolab_runtime = RoboLabEpisodeRuntime(**kwargs)
+        runtime = RoboLabEpisodeRuntime(**kwargs)
+        host._robolab_runtime = runtime
+        self._runtime = runtime
 
     def open_episode(
         self,
@@ -580,6 +599,7 @@ class RoboLabBackend(WorkerBackend):
             host._robolab_runtime.close_episode()
 
     def shutdown(self, host: Any) -> None:
+        self._runtime = None
         if host._robolab_runtime is not None:
             host._robolab_runtime.close()
             host._robolab_runtime = None
@@ -913,7 +933,7 @@ for _spec in (
         resize_policy="always",
         action_kind="single_arm",
         gpu_mode="cuda",
-        default_vram_policy_gb=(6.0, 3.0),
+        default_vram_policy_gb=(4.5, 3.5),
         primitives_module="robots.rl.envs.robolab",
         primitives_cls_name="RoboLabRLPrimitives",
         backend_cls=RoboLabBackend,
@@ -938,7 +958,7 @@ for _spec in (
         resize_policy="always",
         action_kind="dynamic",
         gpu_mode="cuda",
-        default_vram_policy_gb=(3.5, 3.5),
+        default_vram_policy_gb=(4.8, 4.6),
         primitives_module="robots.rl.envs.robouniverse",
         primitives_cls_name="RoboUniverseRLPrimitives",
         backend_cls=RoboUniverseBackend,

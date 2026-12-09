@@ -2,17 +2,18 @@
 # (replicate on 3 env nodes = 24 GPUs for 88-GPU Stage 1, or 5 env nodes = 40 GPUs for 168-GPU Stage 1).
 # Pairs with `train_qwen3.8_27b_rpent_async_grpo_stage1_4env_88gpu.yaml` (160g = 1,280 slots).
 #
-# Because RoboDojo & RoboTwin are inactive during Stage 1, each GPU comfortably hosts
-# 2 Cohort-8 RoboLab workers (16w x 8 = 128 slots/node = 384 slots across 3 nodes = 48g),
-# saturating Stage 1's RoboLab-heavy mix with zero HTTP door queuing!
+# Because RoboTwin & RoboUniverse are inactive during Stage 1, each GPU comfortably hosts
+# 8 PEAR single-slot RoboLab workers (~5.9 GiB/worker under CUDA MPS + single-env PhysX + PEAR DLSS fast mode,
+# 64w/node = 192 warm workers across 3 nodes), with `max_workers_per_case: 4` streaming
+# 8-trajectory GRPO groups in 2 sub-second warm-reset waves!
 #
 # Per-node capacity (x3 nodes = 24 GPUs; x5 nodes = 40 GPUs):
 #   - sam3      (:28520):   8w (1 per GPU)
-#   - robolab   (:28564):  16w x 8 = 128 slots/node (384 on 3n = 48g | 640 on 5n >= 76g)
+#   - robolab   (:28564):  64w x 1 =  64 slots/node (192 on 3n | 320 on 5n, warm-reused)
 #   - maniskill (:28567): 112w x 1 = 112 slots/node (336 on 3n >= 40g | 560 on 5n >= 64g)
 #   - libero    (:28561): 112w x 1 = 112 slots/node (336 on 3n >= 40g | 560 on 5n >= 64g)
 #   - metaworld (:28565):  88w x 1 =  88 slots/node (264 on 3n >= 32g | 440 on 5n >= 52g)
-#   Total: 440 slots/node (1,320 cluster on 3n >= 1,280 | 2,200 cluster on 5n >= 2,048).
+#   Total: 376 physical workers/node (1,128 on 3n | 1,880 on 5n; warm reuse streams 8-traj GRPO groups).
 
 host: 0.0.0.0
 log_dir: /path/to/rpent_ppo/logs/sim_services_stage1_4env
@@ -75,8 +76,11 @@ simulators:
     host: 0.0.0.0
     port: 28564
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 16
-    slots_per_worker: 8
+    workers: 64
+    slots_per_worker: 1
+    max_workers_per_case: 4
+    min_free_vram_gb: 4.5
+    open_est_vram_gb: 3.5
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600

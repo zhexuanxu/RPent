@@ -8,12 +8,10 @@
 #     python /path/to/rpent_ppo/repos/RPent/tools/rl/serve.py \
 #     --config /path/to/sim_services_5env_h100.yaml
 #
-# Capacity & VRAM budget (144 concurrent slots across 8x 80GB H100):
-# - Per GPU: 5 LIBERO + 4 RoboTwin + 2 RoboDojo + 2 RoboLab + 5 MetaWorld + 1 SAM3
-# - Each active IsaacSim worker (RoboDojo / RoboLab) peaks at ~11.5-12.5 GiB VRAM;
-#   4 IsaacSim workers/GPU + SAM3 + MuJoCo/SAPIEN peaks at ~58-65 GiB / 81.5 GiB.
-# - Staggered GPU lists for RoboDojo ([0..7]) vs RoboLab ([4..7, 0..3]) balance startup
-#   memory spikes across GPUs.
+# Capacity & VRAM budget (176 concurrent slots across 8x 80GB H100):
+# - Strict dual-Isaac GPU pool isolation: RoboLab on GPUs [0..3] (8w/GPU, ~5.9 GiB/worker
+#   with single-env PhysX + PEAR DLSS Performance fast mode) and RoboUniverse on GPUs [4..7]
+#   (8w/GPU, ~4.7 GiB/worker with PEAR DLSS Performance + translucency preserved).
 #
 # Pre-flight requirements on air-gapped clusters:
 # 1. Verify all 8 GPUs pass simultaneous Vulkan SimulationApp startup before assigning
@@ -80,7 +78,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/robotwin/bin/python
     host: 0.0.0.0
     port: 28562
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 32
     assets_path: /path/to/rpent_ppo/assets/robotwin
     sam3_endpoint: http://127.0.0.1:28520
@@ -102,6 +100,8 @@ simulators:
     workers: 32
     render_quality: fast
     max_workers_per_case: 2
+    min_free_vram_gb: 4.8
+    open_est_vram_gb: 4.6
     assets_path: /path/to/rpent_ppo/assets/robouniverse
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
@@ -127,6 +127,11 @@ simulators:
     port: 28564
     gpus: [0, 1, 2, 3]
     workers: 32
+    slots_per_worker: 1
+    max_workers_per_case: 4
+    min_free_vram_gb: 4.5
+    open_est_vram_gb: 3.5
+    render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
     max_episodes_per_worker: 30
@@ -148,7 +153,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/metaworld/bin/python
     host: 0.0.0.0
     port: 28565
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 40
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600

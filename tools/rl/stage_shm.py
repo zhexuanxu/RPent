@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -155,6 +156,30 @@ def rewrite_staged_venv(
         if new_text != text:
             pth.write_text(new_text, encoding="utf-8")
             rewritten.append(str(pth))
+
+    # 5. Rewrite PEP 660 *editable*.py finder modules so editable installs never resolve old_roots.
+    for finder_py in venv_dir.glob("lib/python*/site-packages/*editable*.py"):
+        name_low = finder_py.name.lower()
+        text = finder_py.read_text(encoding="utf-8", errors="ignore")
+        new_text = text
+        for old_p in old_prefixes:
+            if old_p in new_text:
+                new_text = new_text.replace(old_p, str(stage_root))
+        if staged_rpent is not None and "rpent" in name_low:
+            new_text = re.sub(
+                r"(['\"])([^'\"]*/RPent)((?:/[^'\"]*)?)\1",
+                lambda m: f"{m.group(1)}{staged_rpent}{m.group(3)}{m.group(1)}",
+                new_text,
+            )
+        if staged_rlinf is not None and "rlinf" in name_low:
+            new_text = re.sub(
+                r"(['\"])([^'\"]*/RLinf)((?:/[^'\"]*)?)\1",
+                lambda m: f"{m.group(1)}{staged_rlinf}{m.group(3)}{m.group(1)}",
+                new_text,
+            )
+        if new_text != text:
+            finder_py.write_text(new_text, encoding="utf-8")
+            rewritten.append(str(finder_py))
 
     return rewritten
 

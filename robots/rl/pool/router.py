@@ -45,7 +45,10 @@ def _wants_binary(accept: str) -> bool:
 
 
 def _is_cohort_busy_503(status_code: int, detail: str) -> bool:
-    return status_code == 503 and "cohort busy:" in detail.lower()
+    if status_code != 503:
+        return False
+    low = detail.lower()
+    return "cohort busy:" in low or "per-case cap busy:" in low
 
 
 class SimPoolRouter:
@@ -168,22 +171,16 @@ class SimPoolRouter:
             return None
         parts = [str(task.get("suite") or ""), str(name)]
         if env == "robolab":
-            import hashlib
-            import os
+            from robots.robolab.episode_server import resolve_robolab_shoulder_camera
 
-            shoulder = str(task.get("shoulder_camera") or "")
-            rand_shoulder = bool(task.get("randomize_shoulder_camera")) or (
-                os.environ.get("RPENT_ROBOLAB_RANDOMIZE_SHOULDER", "").strip().lower()
-                in {"1", "true", "yes"}
+            shoulder = resolve_robolab_shoulder_camera(
+                str(name),
+                int(task.get("seed", 0)),
+                shoulder_camera=task.get("shoulder_camera"),
+                randomize_shoulder_camera=bool(
+                    task.get("randomize_shoulder_camera", False)
+                ),
             )
-            if shoulder == "random" or (not shoulder and rand_shoulder):
-                seed = int(task.get("seed", 0))
-                digest = hashlib.sha256(f"{name}:{seed}".encode()).digest()
-                shoulder = (
-                    "over_shoulder_right_camera"
-                    if (digest[0] & 1)
-                    else "over_shoulder_left_camera"
-                )
             parts.append(f"cam={shoulder}")
         elif env == "robodojo":
             parts.append(str(task.get("env_cfg_type") or "arx_x5"))
@@ -212,10 +209,10 @@ class SimPoolRouter:
         candidates = healthy or pool
 
         # Soft task-affinity preference for Cohort multi-slot packing (e.g. IsaacSim)
-        # and retained single-slot warm runtime reuse (e.g. RoboUniverse case reuse).
+        # and retained single-slot warm runtime reuse (RoboUniverse / PEAR RoboLab).
         preferred: str | None = None
         if len(self.backends) > 1 and (
-            self._cohort_backends or self.environment == "robouniverse"
+            self._cohort_backends or self.environment in {"robouniverse", "robolab"}
         ):
             aff = self._affinity_key(payload, default_env=self.environment)
             if aff is not None:

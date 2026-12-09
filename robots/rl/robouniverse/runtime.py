@@ -53,11 +53,84 @@ _PIPER_X_URDF_SHA256 = (
 )
 _FAST_KIT_FLAGS = (
     "--/rtx/ambientOcclusion/enabled=false",
-    "--/rtx/reflections/enabled=false",
-    "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+    "--/rtx-transient/dlssg/enabled=false",
+    "--/rtx/pathtracing/optixDenoiser/enabled=false",
+    "--/rtx/post/dlss/execMode=0",
+    "--/rtx/translucency/enabled=true",
+    "--/rtx-transient/resourcemanager/memoryBudget=0.02",
+    "--/rtx/hydra/materialSyncLoads=true",
     "--/rtx/materialDb/syncLoads=true",
     "--/omni.kit.plugin/syncUsdLoads=true",
 )
+# Red Line A & NRD visual fidelity: /rtx/translucency/* (glass jars/lids),
+# /rtx/reflections/* (metallic pots), and real-time NRD shadow/GI denoisers stay enabled
+# so rendered frames are free of 1-spp DomeLight/area-light speckle noise, while
+# AO, DLSS-G, PathTracing OptiX denoiser, and full-res DLAA (downgraded to DLSS Performance)
+# are locked off in fast mode.
+_FAST_DISABLED_BOOL_SETTINGS: frozenset[str] = frozenset(
+    {
+        "/rtx/ambientOcclusion/enabled",
+        "/rtx-transient/dlssg/enabled",
+        "/rtx/pathtracing/optixDenoiser/enabled",
+    }
+)
+_SINGLE_SCENE_PHYSX_GPU_CAPACITIES: dict[str, int] = {
+    "gpu_temp_buffer_capacity": 2**24,  # 16 MiB
+    "gpu_heap_capacity": 2**25,  # 32 MiB
+    "gpu_collision_stack_size": 2**25,  # 32 MiB
+    "gpu_max_rigid_contact_count": 2**19,  # 524,288 contacts
+    "gpu_max_rigid_patch_count": 2**16,  # 65,536 patches
+    "gpu_found_lost_pairs_capacity": 2**18,  # 262,144 pairs
+    "gpu_found_lost_aggregate_pairs_capacity": 2**19,  # 524,288 agg pairs
+    "gpu_total_aggregate_pairs_capacity": 2**18,  # 262,144 total agg pairs
+    "gpu_max_soft_body_contacts": 2**17,  # 131,072 contacts
+    "gpu_max_particle_contacts": 2**17,  # 131,072 contacts
+    "gpu_max_num_partitions": 4,
+}
+
+
+class _FastCarbSettingsProxy:
+    """Intercept post-init carb.settings writes in fast mode while preserving translucency & NRD."""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+
+    def set_bool(self, path: str, value: Any) -> Any:
+        key = str(path)
+        if key in _FAST_DISABLED_BOOL_SETTINGS:
+            return self._raw.set_bool(key, False)
+        return self._raw.set_bool(path, bool(value))
+
+    def set_int(self, path: str, value: Any) -> Any:
+        key = str(path)
+        ival = int(value)
+        if key == "/rtx/post/aa/op" and ival == 4:
+            self._raw.set_int("/rtx/post/dlss/execMode", 0)
+            return self._raw.set_int(key, 3)
+        if key == "/rtx/post/dlss/execMode" and ival > 0:
+            return self._raw.set_int(key, 0)
+        return self._raw.set_int(path, ival)
+
+    def set(self, path: str, value: Any) -> Any:
+        key = str(path)
+        if key in _FAST_DISABLED_BOOL_SETTINGS:
+            return self._raw.set_bool(key, False)
+        if key == "/rtx/post/aa/op":
+            try:
+                ival = int(value)
+            except (TypeError, ValueError):
+                ival = -1
+            if ival == 4:
+                self._raw.set_int("/rtx/post/dlss/execMode", 0)
+                return self._raw.set_int(key, 3)
+        if key == "/rtx/post/dlss/execMode":
+            return self._raw.set_int(key, 0)
+        return self._raw.set(path, value)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
 
 
 def _is_single_isolated_gpu(vis: str) -> bool:
@@ -1052,6 +1125,26 @@ def _patch_replicator() -> None:
     rep.create.render_product = _wrapped_render_product
     rep.AnnotatorRegistry.get_annotator = _wrapped_get_annotator
     rep.orchestrator.step = _wrapped_orch_step
+    try:
+        rep_settings = getattr(rep, "settings", None)
+        orig_set_rtx_rt = getattr(rep_settings, "set_render_rtx_realtime", None)
+        if callable(orig_set_rtx_rt) and not getattr(
+            orig_set_rtx_rt, "_rpent_fast_wrapped", False
+        ):
+
+            def _wrapped_set_render_rtx_realtime(antialiasing="DLSS", *a, **kw):
+                if (
+                    os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() == "fast"
+                    and isinstance(antialiasing, str)
+                    and antialiasing.strip().lower() == "dlaa"
+                ):
+                    antialiasing = "DLSS"
+                return orig_set_rtx_rt(antialiasing, *a, **kw)
+
+            _wrapped_set_render_rtx_realtime._rpent_fast_wrapped = True
+            rep_settings.set_render_rtx_realtime = _wrapped_set_render_rtx_realtime
+    except Exception:
+        pass
 
 
 def _is_single_isolated_gpu(vis: str) -> bool:
@@ -1074,19 +1167,143 @@ def _remap_isolated_cuda_arg(dev):
     return dev
 
 
+_FAST_DISABLED_BOOL_SETTINGS = frozenset(
+    {
+        "/rtx/ambientOcclusion/enabled",
+        "/rtx-transient/dlssg/enabled",
+        "/rtx/pathtracing/optixDenoiser/enabled",
+    }
+)
+_SINGLE_SCENE_PHYSX_GPU_CAPACITIES = {
+    "gpu_temp_buffer_capacity": 2**24,
+    "gpu_heap_capacity": 2**25,
+    "gpu_collision_stack_size": 2**25,
+    "gpu_max_rigid_contact_count": 2**19,
+    "gpu_max_rigid_patch_count": 2**16,
+    "gpu_found_lost_pairs_capacity": 2**18,
+    "gpu_found_lost_aggregate_pairs_capacity": 2**19,
+    "gpu_total_aggregate_pairs_capacity": 2**18,
+    "gpu_max_soft_body_contacts": 2**17,
+    "gpu_max_particle_contacts": 2**17,
+    "gpu_max_num_partitions": 4,
+}
+
+
+class _FastCarbSettingsProxy:
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def set_bool(self, path, value):
+        key = str(path)
+        if key in _FAST_DISABLED_BOOL_SETTINGS:
+            return self._raw.set_bool(key, False)
+        return self._raw.set_bool(path, bool(value))
+
+    def set_int(self, path, value):
+        key = str(path)
+        ival = int(value)
+        if key == "/rtx/post/aa/op" and ival == 4:
+            self._raw.set_int("/rtx/post/dlss/execMode", 0)
+            return self._raw.set_int(key, 3)
+        if key == "/rtx/post/dlss/execMode" and ival > 0:
+            return self._raw.set_int(key, 0)
+        return self._raw.set_int(path, ival)
+
+    def set(self, path, value):
+        key = str(path)
+        if key in _FAST_DISABLED_BOOL_SETTINGS:
+            return self._raw.set_bool(key, False)
+        if key == "/rtx/post/aa/op":
+            try:
+                ival = int(value)
+            except (TypeError, ValueError):
+                ival = -1
+            if ival == 4:
+                self._raw.set_int("/rtx/post/dlss/execMode", 0)
+                return self._raw.set_int(key, 3)
+        if key == "/rtx/post/dlss/execMode":
+            return self._raw.set_int(key, 0)
+        return self._raw.set(path, value)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _install_fast_rtx_settings_guard() -> None:
+    if os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() != "fast":
+        return
+    try:
+        import carb.settings
+
+        orig_get = carb.settings.get_settings
+        if getattr(orig_get, "_rpent_fast_wrapped", False):
+            raw = getattr(orig_get, "_rpent_raw_get", orig_get)()
+        else:
+            raw = orig_get()
+
+            def _wrapped_get_settings():
+                return _FastCarbSettingsProxy(orig_get())
+
+            _wrapped_get_settings._rpent_fast_wrapped = True
+            _wrapped_get_settings._rpent_raw_get = orig_get
+            carb.settings.get_settings = _wrapped_get_settings
+
+        for key in _FAST_DISABLED_BOOL_SETTINGS:
+            try:
+                raw.set_bool(key, False)
+            except Exception:
+                pass
+        try:
+            raw.set_int("/rtx/post/dlss/execMode", 0)
+        except Exception:
+            pass
+        # Red Line A: explicitly preserve RTX translucency for glass/transparent tasks.
+        try:
+            raw.set_bool("/rtx/translucency/enabled", True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _apply_single_scene_physx_limits(phys_ctx, sim_params=None) -> None:
+    explicit = sim_params if isinstance(sim_params, dict) else {}
+    for attr, cap in _SINGLE_SCENE_PHYSX_GPU_CAPACITIES.items():
+        if attr in explicit:
+            continue
+        setter = getattr(phys_ctx, f"set_{attr}", None)
+        if callable(setter):
+            try:
+                setter(int(cap))
+            except Exception:
+                pass
+
+
 def _patch_world_reset() -> None:
     if _STATE["world_patched"]:
         return
     try:
         import inspect
+        from isaacsim.core.api.physics_context import PhysicsContext
         from isaacsim.core.api.simulation_context import SimulationContext
         from isaacsim.core.api.world import World
+        orig_phys_init = PhysicsContext.__init__
         orig_sim_init = SimulationContext.__init__
         orig_reset = World.reset
         orig_world_step = World.step
         step_accepts_update_fabric = (
             "update_fabric" in inspect.signature(orig_world_step).parameters
         )
+
+        def _wrapped_phys_init(self, *args, **kwargs):
+            sim_params = kwargs.get("sim_params")
+            if sim_params is None and len(args) >= 4:
+                sim_params = args[3]
+            res = orig_phys_init(self, *args, **kwargs)
+            _apply_single_scene_physx_limits(self, sim_params)
+            return res
 
         def _wrapped_sim_init(self, *args, **kwargs):
             if "device" in kwargs:
@@ -1106,6 +1323,7 @@ def _patch_world_reset() -> None:
                 kwargs = {k: v for k, v in kwargs.items() if k != "update_fabric"}
             return orig_world_step(self, *args, **kwargs)
 
+        PhysicsContext.__init__ = _wrapped_phys_init
         SimulationContext.__init__ = _wrapped_sim_init
         World.reset = _wrapped_reset
         World.step = _wrapped_world_step
@@ -1125,6 +1343,7 @@ def _patch_simulation_app(mod) -> None:
 
     def _wrapped_init(self, launch_config=None, experience="", *args, **kwargs):
         cfg = dict(launch_config or {})
+        is_fast = os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() == "fast"
         cfg["multi_gpu"] = False
         phys_gpu = (
             os.environ.get("RPENT_PHYSICAL_GPU", "").strip()
@@ -1134,6 +1353,24 @@ def _patch_simulation_app(mod) -> None:
             cfg["active_gpu"] = int(phys_gpu)
             cfg["physics_gpu"] = 0
         cfg.setdefault("fast_shutdown", True)
+        if is_fast:
+            # All 500 RoboUniverse tasks capture via Replicator render_products; shrink
+            # SimulationApp's unused 1280x720 default viewport, disable unused PathTracing
+            # OptiX denoiser, and use DLSS Performance (anti_aliasing=3 + execMode=0) so
+            # NRD temporal shadow/GI denoising stays 100% noise-free at 1/4 G-buffer cost.
+            cfg["width"] = 64
+            cfg["height"] = 64
+            cfg["window_width"] = 64
+            cfg["window_height"] = 64
+            cfg["anti_aliasing"] = 3
+            cfg["denoiser"] = False
+            cfg["samples_per_pixel_per_frame"] = 1
+            cfg["max_bounces"] = 1
+            cfg["max_specular_transmission_bounces"] = 2
+            cfg["max_volume_bounces"] = 0
+            cfg["enable_crashreporter"] = False
+            cfg["disable_viewport_updates"] = True
+            cfg.setdefault("limit_cpu_threads", 4)
         extra = list(cfg.get("extra_args") or [])
         kw_extra = kwargs.pop("extra_args", None)
         if kw_extra is not None:
@@ -1150,12 +1387,16 @@ def _patch_simulation_app(mod) -> None:
         fast_flags = (
             (
                 "--/rtx/ambientOcclusion/enabled=false",
-                "--/rtx/reflections/enabled=false",
-                "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+                "--/rtx-transient/dlssg/enabled=false",
+                "--/rtx/pathtracing/optixDenoiser/enabled=false",
+                "--/rtx/post/dlss/execMode=0",
+                "--/rtx/translucency/enabled=true",
+                "--/rtx-transient/resourcemanager/memoryBudget=0.02",
+                "--/rtx/hydra/materialSyncLoads=true",
                 "--/rtx/materialDb/syncLoads=true",
                 "--/omni.kit.plugin/syncUsdLoads=true",
             )
-            if os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() == "fast"
+            if is_fast
             else ()
         )
         for flag in (*PEAR_ISAAC_KIT_FLAGS, *fast_flags, "--/physics/updateToUsd=true"):
@@ -1163,6 +1404,7 @@ def _patch_simulation_app(mod) -> None:
                 extra.append(flag)
         cfg["extra_args"] = extra
         orig_init(self, cfg, experience, *args, **kwargs)
+        _install_fast_rtx_settings_guard()
         vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if _is_single_isolated_gpu(vis):
             if os.environ.get("EMBODY_SIM_GPU", "").strip() not in ("", "0"):
@@ -1355,6 +1597,35 @@ def _episode_parameters(task: dict[str, Any], max_episode_steps: int) -> dict[st
     }
 
 
+def _resolve_robouniverse_scratch_dir(
+    scratch_parent: str | Path | None, isaac_cache_root: str
+) -> Path | None:
+    """Place worker scratch under per-worker ``isaac_cache_dir`` in ``/dev/shm`` so retire/shutdown reaps it."""
+    scratch_str = "" if scratch_parent is None else str(scratch_parent)
+    use_cache_root_scratch = bool(
+        isaac_cache_root
+        and Path(isaac_cache_root).is_dir()
+        and (
+            scratch_parent is None
+            or scratch_str.startswith("/tmp/rpent-robouniverse-pool-")
+        )
+    )
+    if use_cache_root_scratch:
+        root = Path(isaac_cache_root)
+        if scratch_parent is not None:
+            sp = Path(scratch_parent)
+            if sp.name.startswith("worker-") and sp.parent.name.startswith(
+                "rpent-robouniverse-pool-"
+            ):
+                return root / "workers" / sp.parent.name / sp.name / "ru_scratch"
+        return root / "ru_scratch"
+    return (
+        None
+        if scratch_parent is None
+        else Path(scratch_parent).expanduser().resolve()
+    )
+
+
 class RoboUniverseSession:
     """Own the subprocess for one task and expose its public episode state."""
 
@@ -1387,23 +1658,7 @@ class RoboUniverseSession:
         if os.sep in interpreter:
             interpreter = os.path.abspath(interpreter)
         isaac_cache_root = env.get("RPENT_ISAAC_CACHE_ROOT", "").strip()
-        scratch_str = "" if scratch_parent is None else str(scratch_parent)
-        use_cache_root_scratch = bool(
-            isaac_cache_root
-            and Path(isaac_cache_root).is_dir()
-            and (
-                scratch_parent is None
-                or scratch_str.startswith("/tmp/rpent-robouniverse-pool-")
-            )
-        )
-        if use_cache_root_scratch:
-            scratch: Path | None = Path(isaac_cache_root) / "ru_scratch"
-        else:
-            scratch = (
-                None
-                if scratch_parent is None
-                else Path(scratch_parent).expanduser().resolve()
-            )
+        scratch = _resolve_robouniverse_scratch_dir(scratch_parent, isaac_cache_root)
         if env.get("MALLOC_ARENA_MAX") in ("1", "2"):
             env["MALLOC_ARENA_MAX"] = "8"
         if scratch is not None:
@@ -2574,6 +2829,14 @@ def _serve(connection: socket.socket) -> None:
             mounts_path = work_dir / "robot_mounts.json"
             if mounts_path.exists():
                 mounts_path.unlink()
+            rgbd_dir = work_dir / "_rpent_rgbd"
+            if rgbd_dir.is_dir():
+                for stale_file in rgbd_dir.iterdir():
+                    if stale_file.name.startswith(("slot_", ".slot_", "_cached_scene_")):
+                        try:
+                            stale_file.unlink()
+                        except OSError:
+                            pass
             current = {
                 **metadata,
                 "seed": _episode_seed(spec, episode),

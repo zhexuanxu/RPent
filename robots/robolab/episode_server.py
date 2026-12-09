@@ -49,13 +49,44 @@ _JAWS = ("left_inner_finger", "right_inner_finger")
 _GRIPPER_PATH = "Gripper/Robotiq_2F_85"
 _PAD_MESH = "Defeatured_2F_85_PAD_OPEN_fingertipsstep"
 
-# Balanced RTX preset: preserves denoiser/AA while cutting VRAM overhead.
+# Fast RTX preset (PEAR-aligned conservative policy): preserves NRD real-time direct/GI
+# shadow denoising and native texture-streaming budgets (preventing 1-spp DomeLight speckle
+# noise or blurred/unloaded textures), disables AO/reflections/DLSS-G/PathTracing OptiX
+# denoiser, shrinks unused default 1280x720 viewport to 64x64, and uses DLSS Performance
+# (execMode=0).
 _FAST_KIT_FLAGS = (
+    "--/app/renderer/resolution/width=64",
+    "--/app/renderer/resolution/height=64",
+    "--/app/window/width=64",
+    "--/app/window/height=64",
+    "--/rtx/rendermode=RaytracedLighting",
     "--/rtx/ambientOcclusion/enabled=false",
     "--/rtx/reflections/enabled=false",
-    "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+    "--/rtx-transient/dlssg/enabled=false",
+    "--/rtx/pathtracing/optixDenoiser/enabled=false",
+    "--/rtx/post/dlss/execMode=0",
+    "--/rtx-transient/resourcemanager/memoryBudget=0.02",
+    "--/rtx/materialDb/syncLoads=true",
     "--/rtx/hydra/materialSyncLoads=true",
+    "--/omni.kit.plugin/syncUsdLoads=true",
 )
+# Right-sized single-environment (num_envs == 1) PhysX GPU buffer capacities.
+# Upstream RoboLab base.py hardcodes 1 GiB each for temp/heap/collision_stack (3 GiB)
+# plus 4096-env IsaacLab contact/aggregate pair tables; shrinking strictly the buffer
+# capacities for num_envs=1 saves >3.1 GiB per worker with 100% identical solver physics.
+_SINGLE_ENV_PHYSX_CAPACITIES: dict[str, int] = {
+    "gpu_temp_buffer_capacity": 2**24,                  # 16 MiB (vs 2**30 = 1 GiB)
+    "gpu_heap_capacity": 2**25,                         # 32 MiB initial, auto-grows (vs 2**30 = 1 GiB)
+    "gpu_collision_stack_size": 2**25,                  # 32 MiB (vs 2**30 = 1 GiB)
+    "gpu_max_rigid_contact_count": 2**19,               # 524,288 contacts (>250x 1-env need, vs 2**23)
+    "gpu_max_rigid_patch_count": 2**15,                 # 32,768 patches (vs 5 * 2**15)
+    "gpu_found_lost_pairs_capacity": 2**18,             # 262,144 pairs (vs 2**21)
+    "gpu_found_lost_aggregate_pairs_capacity": 2**19,   # 524,288 pairs (vs 2**25)
+    "gpu_total_aggregate_pairs_capacity": 2**18,        # 262,144 pairs (vs 2**21)
+    "gpu_max_soft_body_contacts": 2**17,                # 131,072 (vs 2**20)
+    "gpu_max_particle_contacts": 2**17,                 # 131,072 (vs 2**20)
+    "gpu_max_num_partitions": 4,                        # power of 2 (vs 8)
+}
 _COMMON_KIT_FLAGS = (
     *PEAR_ISAAC_KIT_FLAGS,
     "--/physics/cudaDevice=0",
@@ -642,6 +673,71 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
         return self.get_motion_state()
 
 
+def resolve_robolab_shoulder_camera(
+    task: str,
+    seed: int,
+    *,
+    shoulder_camera: str | None = None,
+    randomize_shoulder_camera: bool = False,
+) -> str:
+    """Resolve the active RoboLab over-shoulder camera deterministically for ``(task, seed)``."""
+    import hashlib
+
+    env_rand = (
+        os.environ.get("RPENT_ROBOLAB_RANDOMIZE_SHOULDER", "").strip().lower()
+    )
+    use_rand = bool(randomize_shoulder_camera) or env_rand in {"1", "true", "yes"}
+    if shoulder_camera in {
+        "over_shoulder_left_camera",
+        "over_shoulder_right_camera",
+    }:
+        return shoulder_camera
+    if shoulder_camera == "random" or use_rand:
+        digest = hashlib.sha256(f"{task}:{int(seed)}".encode()).digest()
+        return (
+            "over_shoulder_right_camera"
+            if (digest[0] & 1)
+            else "over_shoulder_left_camera"
+        )
+    return "over_shoulder_left_camera"
+
+
+def _apply_single_env_physx_cfg(cfg: Any) -> None:
+    """Shrink multi-env PhysX GPU buffer capacities to ample single-env sizes without touching solver physics."""
+    scene_cfg = getattr(cfg, "scene", None)
+    if int(getattr(scene_cfg, "num_envs", 1) or 1) != 1:
+        return
+    physx = getattr(getattr(cfg, "sim", None), "physx", None)
+    if physx is None:
+        return
+    for attr_name, target_cap in _SINGLE_ENV_PHYSX_CAPACITIES.items():
+        if hasattr(physx, attr_name):
+            cur = getattr(physx, attr_name)
+            if isinstance(cur, int) and cur > target_cap:
+                setattr(physx, attr_name, int(target_cap))
+
+
+def _apply_fast_render_cfg(cfg: Any, *, native_recording: bool = False) -> None:
+    """Configure IsaacLab RenderCfg for fast RL mode while keeping NRD direct/GI denoising intact."""
+    render_cfg = getattr(getattr(cfg, "sim", None), "render", None)
+    if render_cfg is not None:
+        if hasattr(render_cfg, "rendering_mode"):
+            render_cfg.rendering_mode = "balanced"
+        if hasattr(render_cfg, "enable_dlssg"):
+            render_cfg.enable_dlssg = False
+        if hasattr(render_cfg, "enable_ambient_occlusion"):
+            render_cfg.enable_ambient_occlusion = False
+        if hasattr(render_cfg, "enable_reflections"):
+            render_cfg.enable_reflections = False
+        if hasattr(render_cfg, "dlss_mode"):
+            # IsaacLab RenderCfg.dlss_mode is int | None: 0=Performance, 1=Balanced, 2=Quality, 3=Auto.
+            render_cfg.dlss_mode = 0
+    if not native_recording:
+        viewer = getattr(cfg, "viewer", None)
+        if viewer is not None and hasattr(viewer, "resolution"):
+            viewer.resolution = (64, 64)
+
+
 def _install_contact_object_guard() -> None:
     """Filter phantom ``contact_object_list`` names absent from the USD scene."""
     from robolab.core.environments import config as robolab_cfg_mod
@@ -724,6 +820,8 @@ class RoboLabEpisodeRuntime:
         )
         self._scene: Any = None
         self._scene_key: tuple[Any, ...] | None = None
+        self._native_episode_length_s: float = 0.0
+        self._step_dt: float = 0.0
         self._active_cameras: tuple[str, ...] = CAMERAS
         self._instruction: str = ""
         self._defer_render: bool = True
@@ -797,8 +895,71 @@ class RoboLabEpisodeRuntime:
             env.step(tensor)
         self._render_dirty = True
 
+    @property
+    def retained_case(self) -> str | None:
+        """Identify the warm-loaded ``robolab:<task>:<shoulder>`` scene available for fast reset."""
+        if (
+            self._scene is None
+            or self._scene_key is None
+            or self._scene_failed
+            or self._slot_diverged
+        ):
+            return None
+        task_name, active_shoulder, _w, _h, native_recording = self._scene_key
+        if native_recording:
+            return None
+        return f"robolab:{task_name}:{active_shoulder}"
+
+    def evict_idle(self) -> None:
+        """Release any retained scene on an idle worker."""
+        self._release_scene()
+
     def _reset_scene(self, seed: int, *, initial: bool = False) -> None:
         env = self._scene
+        try:
+            unwrapped = getattr(env, "unwrapped", env)
+            term = unwrapped.action_manager.get_term("arm_action")
+            term.cfg.controller.ik_params["lambda_val"] = _IK_DAMPING_DEFAULT
+            ik_ctrl = getattr(term, "_ik_controller", None)
+            if ik_ctrl is not None and callable(getattr(ik_ctrl, "reset", None)):
+                ik_ctrl.reset()
+            proc_act = getattr(term, "_processed_actions", None)
+            if proc_act is not None and callable(getattr(proc_act, "zero_", None)):
+                proc_act.zero_()
+        except Exception:
+            pass
+        try:
+            articulations = getattr(getattr(env, "scene", None), "articulations", None)
+            if isinstance(articulations, dict):
+                for art in articulations.values():
+                    data = getattr(art, "data", None)
+                    def_pos = getattr(data, "default_joint_pos", None)
+                    def_vel = getattr(data, "default_joint_vel", None)
+                    if def_pos is not None and callable(
+                        getattr(art, "set_joint_position_target", None)
+                    ):
+                        art.set_joint_position_target(def_pos.clone())
+                    if def_vel is not None and callable(
+                        getattr(art, "set_joint_velocity_target", None)
+                    ):
+                        art.set_joint_velocity_target(def_vel.clone())
+                    if def_pos is not None and callable(
+                        getattr(art, "set_joint_effort_target", None)
+                    ):
+                        art.set_joint_effort_target(def_pos.clone().zero_())
+        except Exception:
+            pass
+        ws_mod = sys.modules.get("robolab.core.world.world_state")
+        global_world = getattr(ws_mod, "_global_world", None) if ws_mod is not None else None
+        pred_state = getattr(global_world, "_predicate_state", None)
+        if isinstance(pred_state, dict):
+            pred_state.clear()
+        rm = getattr(env, "recorder_manager", None)
+        if rm is not None and callable(getattr(rm, "clear", None)):
+            try:
+                rm.clear()
+            except Exception:
+                pass
         with _suppress_sim_render(env, enabled=self._defer_render and not initial):
             env.reset_eval_state()
             env.reset(seed=int(seed))
@@ -829,7 +990,7 @@ class RoboLabEpisodeRuntime:
             )
 
         import copy
-        import hashlib
+        import inspect
 
         from robolab.constants import set_output_dir
         from robolab.core.environments.config import parse_env_cfg
@@ -838,24 +999,12 @@ class RoboLabEpisodeRuntime:
             auto_register_droid_abs_ik_envs,
         )
 
-        env_rand = (
-            os.environ.get("RPENT_ROBOLAB_RANDOMIZE_SHOULDER", "").strip().lower()
+        active_shoulder = resolve_robolab_shoulder_camera(
+            task,
+            int(seed),
+            shoulder_camera=shoulder_camera,
+            randomize_shoulder_camera=randomize_shoulder_camera,
         )
-        use_rand = bool(randomize_shoulder_camera) or env_rand in {"1", "true", "yes"}
-        if shoulder_camera in {
-            "over_shoulder_left_camera",
-            "over_shoulder_right_camera",
-        }:
-            active_shoulder = shoulder_camera
-        elif shoulder_camera == "random" or use_rand:
-            digest = hashlib.sha256(f"{task}:{seed}".encode()).digest()
-            active_shoulder = (
-                "over_shoulder_right_camera"
-                if (digest[0] & 1)
-                else "over_shoulder_left_camera"
-            )
-        else:
-            active_shoulder = "over_shoulder_left_camera"
         active_cameras = (active_shoulder, "wrist_cam")
 
         width = int(render_width or self._default_render_size[0])
@@ -864,6 +1013,13 @@ class RoboLabEpisodeRuntime:
         scene_key = (task, active_shoulder, width, height, native_recording)
 
         if self._scene is not None and self._scene_key == scene_key and not self._slot_diverged:
+            step_dt = float(getattr(self, "_step_dt", 0.0) or 0.0)
+            native_len_s = float(getattr(self, "_native_episode_length_s", 0.0) or 0.0)
+            if step_dt > 0.0 and native_len_s > 0.0 and hasattr(self._scene, "cfg"):
+                self._scene.cfg.episode_length_s = max(
+                    native_len_s,
+                    float(max_episode_steps) * step_dt,
+                )
             self._reset_scene(int(seed))
             self.flush_render_if_dirty()
             self._active_session = session_id or "__default__"
@@ -904,12 +1060,16 @@ class RoboLabEpisodeRuntime:
                 num_envs=1,
                 use_fabric=True,
             )
+            _apply_single_env_physx_cfg(cfg)
+            if self._render_quality == "fast":
+                _apply_fast_render_cfg(cfg, native_recording=native_recording)
             step_dt = float(getattr(cfg.sim, "dt", 0.0)) * int(
                 getattr(cfg.decimation, "value", getattr(cfg, "decimation", 0))
             )
+            native_episode_length_s = float(getattr(cfg, "episode_length_s", 0.0) or 0.0)
             if step_dt > 0:
                 cfg.episode_length_s = max(
-                    float(cfg.episode_length_s),
+                    native_episode_length_s,
                     float(max_episode_steps) * step_dt,
                 )
             if not native_recording:
@@ -984,9 +1144,21 @@ class RoboLabEpisodeRuntime:
                     dict.fromkeys((*camera.data_types, "distance_to_image_plane"))
                 )
 
-            env, cfg = create_env(cfg, policy="rpent", renderer="realtime")
+            create_kwargs: dict[str, Any] = {
+                "policy": "rpent",
+                "renderer": "realtime",
+            }
+            if self._render_quality == "fast":
+                try:
+                    if "rendering_mode" in inspect.signature(create_env).parameters:
+                        create_kwargs["rendering_mode"] = "balanced"
+                except (TypeError, ValueError):
+                    pass
+            env, cfg = create_env(cfg, **create_kwargs)
             self._scene = env
             self._scene_key = scene_key
+            self._native_episode_length_s = native_episode_length_s
+            self._step_dt = step_dt
             self._active_cameras = active_cameras
             self._instruction = _resolve_robolab_instruction(
                 cfg.instruction, tier="specific"
@@ -1025,6 +1197,8 @@ class RoboLabEpisodeRuntime:
         env, self._scene = self._scene, None
         scratch, self._scratch = self._scratch, None
         self._scene_key = None
+        self._native_episode_length_s = 0.0
+        self._step_dt = 0.0
         self._active_session = None
         self._slot_diverged.clear()
         self._slot_last_action.clear()

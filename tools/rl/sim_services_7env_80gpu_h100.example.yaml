@@ -4,8 +4,10 @@
 # `train_qwen3.8_27b_rpent_async_grpo_stage3_7env_sim2real_80gpu.yaml` (Spec v2.0 Section 5.1 & 5.2).
 #
 # Strict dual-Isaac GPU pool isolation (zero cross-engine VRAM contention):
-#   - Pool A (`robolab`, :28564):      GPUs [0, 1, 2, 3] — 32w/node (64 cluster Stage 2; raise to 36w/node = 72 Stage 3)
-#   - Pool B (`robouniverse`, :28568): GPUs [4, 5, 6, 7] — 32w/node (64 cluster Stage 2; raise to 36w/node = 72 Stage 3)
+#   - Pool A (`robolab`, :28564):      GPUs [0, 1, 2, 3] — 32w/node (~5.9 GiB/w, single-env PhysX + PEAR DLSS fast)
+#   - Pool B (`robouniverse`, :28568): GPUs [4, 5, 6, 7] — 32w/node (~4.7 GiB/w, PEAR DLSS fast + translucency)
+#   - Secondary pools (`robotwin`, `metaworld`, `robopaint`, `maniskill`) list GPUs [4..7, 0..3]
+#     so `% 8` worker remainders land on the lighter Pool B cards (~37.8 GiB base vs ~47.4 GiB Pool A).
 #   - `libero`    (:28561, LIBERO-PRO 20 suites): 96w/node (192 cluster Stage 2; 88w/node = 176 Stage 3)
 #   - `robotwin`  (:28562, Shared CuRobo):        60w/node (120 cluster)
 #   - `metaworld` (:28565, MuJoCo EGL):           44w/node ( 88 cluster Stage 2; 36w/node = 72 Stage 3)
@@ -95,7 +97,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/robotwin/bin/python
     host: 0.0.0.0
     port: 28562
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 60
     render_quality: fast
     assets_path: /path/to/rpent_ppo/assets/robotwin
@@ -117,6 +119,9 @@ simulators:
     gpus: [0, 1, 2, 3]
     workers: 32
     slots_per_worker: 1
+    max_workers_per_case: 4
+    min_free_vram_gb: 4.5
+    open_est_vram_gb: 3.5
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
@@ -146,6 +151,8 @@ simulators:
     slots_per_worker: 1
     render_quality: fast
     max_workers_per_case: 2
+    min_free_vram_gb: 4.8
+    open_est_vram_gb: 4.6
     assets_path: /path/to/rpent_ppo/assets/robouniverse
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
@@ -169,7 +176,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/metaworld/bin/python
     host: 0.0.0.0
     port: 28565
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 44
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520
@@ -185,7 +192,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/robopaint/bin/python
     host: 0.0.0.0
     port: 28566
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     display_base: 100
     workers: 60
     max_episodes_per_worker: 20
@@ -204,7 +211,7 @@ simulators:
     python: /path/to/rpent_ppo/envs/maniskill/bin/python
     host: 0.0.0.0
     port: 28567
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
     workers: 52
     render_quality: fast
     sam3_endpoint: http://127.0.0.1:28520

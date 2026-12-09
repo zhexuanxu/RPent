@@ -373,6 +373,19 @@ def prepare_isaac_worker_cache(
     (worker_cache_dir / ISAAC_KIT_CACHE_DIR_NAME).mkdir(parents=True, exist_ok=True)
     for sub in ISAAC_WORKER_CACHE_VARS.values():
         (worker_cache_dir / sub).mkdir(parents=True, exist_ok=True)
+    tex_cache = worker_cache_dir / "xdg_cache" / "ov" / "texturecache"
+    if tex_cache.is_symlink() and not tex_cache.exists():
+        try:
+            raw_target = Path(os.readlink(tex_cache))
+            resolved_target = (
+                raw_target
+                if raw_target.is_absolute()
+                else (tex_cache.parent / raw_target).resolve()
+            )
+            resolved_target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            tex_cache.unlink(missing_ok=True)
+            tex_cache.mkdir(parents=True, exist_ok=True)
     xdg_rt = worker_cache_dir / ISAAC_XDG_RUNTIME_DIR_NAME
     xdg_rt.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -422,12 +435,16 @@ def ensure_isaac_cache_template(
         env_overrides = prepare_isaac_worker_cache(None, template_dir)
 
         host_tex_cache = Path("/root/.cache/ov/texturecache")
-        if host_tex_cache.is_dir():
+        tex_target = host_tex_cache if host_tex_cache.is_dir() else (cache_root / "shared_texturecache")
+        try:
+            tex_target.mkdir(parents=True, exist_ok=True)
             ov_dir = template_dir / "xdg_cache" / "ov"
             ov_dir.mkdir(parents=True, exist_ok=True)
             tex_link = ov_dir / "texturecache"
-            if not tex_link.exists():
-                tex_link.symlink_to(host_tex_cache)
+            if not tex_link.exists() and not tex_link.is_symlink():
+                tex_link.symlink_to(tex_target)
+        except OSError:
+            pass
 
         env = os.environ.copy()
         for k in (
@@ -728,14 +745,8 @@ def _run_warmup_cli() -> None:
         elif args.warmup_env == "robouniverse":
             from isaacsim import SimulationApp
 
-            fast_flags = (
-                "--/rtx/ambientOcclusion/enabled=false",
-                "--/rtx/reflections/enabled=false",
-                "--/rtx-transient/resourcemanager/memoryBudget=0.04",
-                "--/rtx/materialDb/syncLoads=true",
-                "--/omni.kit.plugin/syncUsdLoads=true",
-                "--/physics/updateToUsd=true",
-            )
+            from robots.rl.robouniverse.runtime import _FAST_KIT_FLAGS
+
             app = SimulationApp(
                 {
                     "headless": True,
@@ -743,11 +754,25 @@ def _run_warmup_cli() -> None:
                     "active_gpu": int(args.gpu),
                     "physics_gpu": 0,
                     "fast_shutdown": True,
+                    "width": 64,
+                    "height": 64,
+                    "window_width": 64,
+                    "window_height": 64,
+                    "anti_aliasing": 3,
+                    "denoiser": False,
+                    "samples_per_pixel_per_frame": 1,
+                    "max_bounces": 1,
+                    "max_specular_transmission_bounces": 2,
+                    "max_volume_bounces": 0,
+                    "enable_crashreporter": False,
+                    "disable_viewport_updates": True,
+                    "limit_cpu_threads": 4,
                     "extra_args": [
                         "--portable-root",
                         str(portable_root),
                         *PEAR_ISAAC_KIT_FLAGS,
-                        *fast_flags,
+                        *_FAST_KIT_FLAGS,
+                        "--/physics/updateToUsd=true",
                     ],
                 }
             )
