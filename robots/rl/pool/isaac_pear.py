@@ -175,6 +175,17 @@ def venv_has_isaaclab(sim_python: str) -> bool:
     return any(venv_root.glob("lib/python3*/site-packages/isaaclab*"))
 
 
+def venv_has_isaacsim(sim_python: str) -> bool:
+    """Return True when ``sim_python`` belongs to a standalone IsaacSim virtual environment."""
+    py_path = Path(sim_python).absolute()
+    if not py_path.is_file() or len(py_path.parents) < 2:
+        return False
+    venv_root = py_path.parents[1]
+    return any(venv_root.glob("lib/python3*/site-packages/isaacsim*")) or any(
+        venv_root.glob("lib/python3*/site-packages/omni*")
+    )
+
+
 def _infer_shm_workspace_root() -> Path | None:
     """Infer an active ``/dev/shm/<workspace>`` root from env vars without hardcoded names."""
     shm_env = os.environ.get("RPENT_SHM_ROOT", "").strip()
@@ -683,7 +694,9 @@ class MPSDaemon:
 def _run_warmup_cli() -> None:
     presize_fd_table()
     parser = argparse.ArgumentParser(description="Warm PEAR portable IsaacSim cache template")
-    parser.add_argument("--warmup-env", choices=("robolab", "robodojo"), required=True)
+    parser.add_argument(
+        "--warmup-env", choices=("robolab", "robodojo", "robouniverse"), required=True
+    )
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--assets-path", default=None)
     args = parser.parse_args()
@@ -712,6 +725,37 @@ def _run_warmup_cli() -> None:
             rt.close_slot("warmup")
             (template_dir / ".warmup_scene_done").write_text("ok\n")
             rt.close()
+        elif args.warmup_env == "robouniverse":
+            from isaacsim import SimulationApp
+
+            fast_flags = (
+                "--/rtx/ambientOcclusion/enabled=false",
+                "--/rtx/reflections/enabled=false",
+                "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+                "--/rtx/materialDb/syncLoads=true",
+                "--/omni.kit.plugin/syncUsdLoads=true",
+                "--/physics/updateToUsd=true",
+            )
+            app = SimulationApp(
+                {
+                    "headless": True,
+                    "multi_gpu": False,
+                    "active_gpu": int(args.gpu),
+                    "physics_gpu": 0,
+                    "fast_shutdown": True,
+                    "extra_args": [
+                        "--portable-root",
+                        str(portable_root),
+                        *PEAR_ISAAC_KIT_FLAGS,
+                        *fast_flags,
+                    ],
+                }
+            )
+            shrink_openexr_pools(2)
+            for _ in range(3):
+                app.update()
+            (template_dir / ".warmup_scene_done").write_text("ok\n")
+            app.close()
         else:
             from robots.robodojo.rlinf_env import RoboDojoEpisodeRuntime
 

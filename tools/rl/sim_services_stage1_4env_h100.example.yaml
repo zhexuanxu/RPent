@@ -57,13 +57,14 @@ simulators:
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
     workers: 112
     render_quality: fast
-    libero_type: standard
+    libero_type: pro
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
     max_episodes_per_worker: 50
     max_concurrent_spawns: 16
     sleepable: false
     env:
+      LIBERO_TYPE: pro
       LIBERO_CONFIG_PATH: /path/to/rpent_ppo/assets/libero-config
       ROBOT_PLATFORM: LIBERO
       MUJOCO_GL: egl

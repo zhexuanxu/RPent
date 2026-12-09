@@ -481,6 +481,7 @@ class _WorkerSessionHost:
                 self.environment,
                 reasoning=reasoning,
                 max_actions_per_call=max_actions,
+                max_parallel_read_calls=int(req.get("max_parallel_read_calls", 8)),
                 include_jaw_mm=effective_jaw_mm,
                 include_orientation_cheatsheet=include_orientation_cheatsheet,
                 max_steps_per_attempt=env.max_steps_per_attempt
@@ -530,8 +531,7 @@ class _WorkerSessionHost:
             result["finalize_on_exit"] = True
         return result
 
-    def execute(self, req: dict[str, Any]) -> dict[str, Any]:
-        sid = req.get("session_id")
+    def _resolve_toolkit(self, sid: Any) -> Any:
         if self._sessions and sid is not None:
             slot = self._sessions.get(str(sid))
             if slot is None:
@@ -541,18 +541,9 @@ class _WorkerSessionHost:
             toolkit = self._toolkit
         if toolkit is None:
             raise RuntimeError("No active session in worker")
-        if req.get("finalize"):
-            if (
-                not self._spec.finalize_on_exit
-                or req["name"] != "finish"
-                or req["arguments"]
-            ):
-                raise ValueError(
-                    "Evaluator finalization requires a supported session and finish with no arguments"
-                )
-            result = toolkit.finalize_episode()
-        else:
-            result = toolkit.execute_tool(req["name"], req["arguments"])
+        return toolkit
+
+    def _package_tool_receipt(self, toolkit: Any, result: Any) -> dict[str, Any]:
         infrastructure_error = toolkit.infrastructure_error
         done = toolkit.completion_result() is not None
         terminal = {}
@@ -573,6 +564,40 @@ class _WorkerSessionHost:
             "infrastructure_error": infrastructure_error,
             "sam3_service_errors": list(toolkit.sam3_service_errors),
         }
+
+    def execute(self, req: dict[str, Any]) -> dict[str, Any]:
+        toolkit = self._resolve_toolkit(req.get("session_id"))
+        if req.get("finalize"):
+            if (
+                not self._spec.finalize_on_exit
+                or req["name"] != "finish"
+                or req["arguments"]
+            ):
+                raise ValueError(
+                    "Evaluator finalization requires a supported session and finish with no arguments"
+                )
+            result = toolkit.finalize_episode()
+        else:
+            result = toolkit.execute_tool(req["name"], req["arguments"])
+        return self._package_tool_receipt(toolkit, result)
+
+    def execute_batch(self, req: dict[str, Any]) -> list[dict[str, Any]]:
+        toolkit = self._resolve_toolkit(req.get("session_id"))
+        raw_calls = req.get("calls") or []
+        if not raw_calls:
+            return []
+        if any(c.get("finalize") for c in raw_calls):
+            raise ValueError("Batch execution does not allow finalize=True")
+        calls = [
+            (str(c["name"]), dict(c.get("arguments") or {})) for c in raw_calls
+        ]
+        if len(calls) > 1 and all(
+            name in {"segment", "back_project"} for name, _ in calls
+        ):
+            results = toolkit.execute_readonly_batch(calls)
+        else:
+            results = [toolkit.execute_tool(name, args) for name, args in calls]
+        return [self._package_tool_receipt(toolkit, res) for res in results]
 
     def _close_env(self) -> None:
         env, self._env = self._env, None
@@ -721,6 +746,8 @@ def _run_worker(args: argparse.Namespace) -> None:
                     result = host.open(cmd)
                 elif op == "execute":
                     result = host.execute(cmd)
+                elif op == "execute_batch":
+                    result = host.execute_batch(cmd)
                 elif op == "close":
                     result = host.close(session_id=cmd.get("session_id"))
                 elif op == "evict_idle":
@@ -732,33 +759,33 @@ def _run_worker(args: argparse.Namespace) -> None:
                     reply["req_id"] = req_id
                 _send_msg(sock, reply)
             except Exception as exc:
-                if args.env == "robopaint":
+                detail = None
+                if isinstance(exc, WorkerInfrastructureError):
+                    detail = exc.detail
+                elif args.env == "robopaint":
                     from robots.rl.envs.robopaint import RoboPaintError
 
-                    detail = None
                     if isinstance(exc, RoboPaintError):
                         detail = exc.as_dict()
-                    elif isinstance(exc, WorkerInfrastructureError):
-                        detail = exc.detail
                     elif op == "open" and isinstance(exc, ValueError):
                         detail = {
                             "kind": "env_setup",
                             "message": str(exc),
                             "retryable": False,
                         }
-                    if detail is not None:
-                        _send_msg(
-                            sock,
-                            {
-                                "ok": False,
-                                "infrastructure_error": {
-                                    **host._task_context,
-                                    **detail,
-                                },
-                                **({"req_id": req_id} if req_id is not None else {}),
+                if detail is not None:
+                    _send_msg(
+                        sock,
+                        {
+                            "ok": False,
+                            "infrastructure_error": {
+                                **host._task_context,
+                                **detail,
                             },
-                        )
-                        continue
+                            **({"req_id": req_id} if req_id is not None else {}),
+                        },
+                    )
+                    continue
                 err_reply: dict[str, Any] = {
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",

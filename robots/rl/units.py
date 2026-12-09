@@ -306,10 +306,7 @@ def strict_tool(declaration: Tool, *, cameras: tuple[str, ...] = ()) -> Tool:
             for other in ("pixel", "box", "mask_id"):
                 if other != name:
                     branch["properties"][other] = {"type": "null"}
-            if name == "mask_id":
-                branch["properties"]["camera"] = {"type": "null"}
-                branch["properties"]["step"] = {"type": "null"}
-            else:
+            if name != "mask_id":
                 branch["required"].append("step")
                 branch["properties"]["step"] = {"type": "integer"}
             if name == "pixel":

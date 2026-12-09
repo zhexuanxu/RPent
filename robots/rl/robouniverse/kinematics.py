@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ _JOINT_COUNTS = {"franka": 7, "agilex": 6}
 _TRANSLATION_TOLERANCE_M = 0.005
 _ROTATION_TOLERANCE_RAD = 0.05
 _ROTATION_WEIGHT_M_PER_RAD = 0.15
-_POSTURE_WEIGHT = 0.002
+_POSTURE_WEIGHT = 1e-3
 _WAYPOINT_TRANSLATION_M = 0.04
 _WAYPOINT_ROTATION_RAD = 0.2
 _WAYPOINT_JOINT_LIMIT = 0.65
@@ -71,7 +72,8 @@ class NoIKSolution(ValueError):
     def __init__(self, residual: PoseResidual) -> None:
         self.residual = residual
         super().__init__(
-            "TCP target is unreachable within tolerance from the attempted IK seeds "
+            "TCP target is unreachable within tolerance; target pose is outside workspace "
+            "or constrained by joint limits "
             f"({residual.position_error_m:.4f} m, {residual.rotation_error_rad:.3f} rad)"
         )
 
@@ -239,7 +241,12 @@ def _horizontal_forward(forward: np.ndarray) -> np.ndarray:
     return projected / norm
 
 
-def _mounting_frame(arms: dict[str, _Arm], forward_in_world: Any) -> Coordinates:
+def _mounting_frame(
+    arms: dict[str, _Arm],
+    forward_in_world: Any,
+    *,
+    table_top_z_m: float | None = None,
+) -> Coordinates:
     up = np.array([0.0, 0.0, 1.0])
     origin = np.mean([arm.mount for arm in arms.values()], axis=0)
     if forward_in_world is None:
@@ -257,7 +264,15 @@ def _mounting_frame(arms: dict[str, _Arm], forward_in_world: Any) -> Coordinates
             _vector(forward_in_world, 3, "shared frame forward")
         )
     basis = np.column_stack((forward, np.cross(up, forward), up))
-    return Coordinates(origin, basis, tcp="calibrated_grasp_tcp")
+    table_height_m: float | None = None
+    if table_top_z_m is not None and np.isfinite(table_top_z_m):
+        table_height_m = float(table_top_z_m - origin[2])
+    return Coordinates(
+        origin,
+        basis,
+        table_height_m=table_height_m,
+        tcp="calibrated_grasp_tcp",
+    )
 
 
 def _workspace_horizontal_delta(
@@ -338,10 +353,16 @@ def _infer_dual_arm_forward(
         # (e.g. yaw=0 along X while joint1=+-pi/2 turns both arms into +-Y workspace).
         if u_lat is None or abs(float(f_l @ u_lat)) <= 0.75:
             return None
-        if n_pos is not None and ws_delta is not None:
-            proj = float(ws_delta @ n_pos)
-            if abs(proj) > 0.06 and abs(proj) > abs(float(ws_delta @ f_l)):
-                return ((-n_pos) if proj < 0.0 else n_pos).tolist()
+        if n_pos is not None:
+            if ws_delta is not None:
+                proj = float(ws_delta @ n_pos)
+                if abs(proj) > 0.06 and abs(proj) > abs(float(ws_delta @ f_l)):
+                    return ((-n_pos) if proj < 0.0 else n_pos).tolist()
+                if abs(float(ws_delta @ f_l)) > abs(proj) + 0.06:
+                    return None
+                if proj < 0.0:
+                    return (-n_pos).tolist()
+            return n_pos.tolist()
         return None
 
     bisect = f_l + f_r
@@ -361,24 +382,130 @@ def _infer_dual_arm_forward(
     return f_l.tolist()
 
 
+_infer_shared_forward = _infer_dual_arm_forward
+
+
+def _resolve_arm_joint_names(
+    native_names: Sequence[str],
+    native_indices: Mapping[str, int],
+    native_units: Sequence[str],
+    robot: str,
+    arm: str,
+) -> tuple[list[str], list[str]]:
+    if robot == "franka":
+        joints: list[str] = []
+        for i in range(1, 8):
+            exact = f"panda_joint{i}"
+            if exact in native_indices:
+                joints.append(exact)
+                continue
+            matched = next(
+                (
+                    n
+                    for n in native_names
+                    if re.fullmatch(rf"(?:.*[_/])?panda[_/]joint{i}", n)
+                ),
+                None,
+            )
+            if matched is None:
+                raise KeyError(exact)
+            joints.append(matched)
+        fingers = [
+            f
+            for f in ("panda_finger_joint1", "panda_finger_joint2")
+            if f in native_indices
+        ]
+        if not fingers:
+            fingers = [
+                n
+                for n in native_names
+                if re.fullmatch(r"(?:.*[_/])?panda[_/]finger[_/]joint[12]", n)
+                and native_units[native_indices[n]] == "m"
+            ][:2]
+        if not fingers:
+            raise KeyError("panda_finger_joint1")
+        return joints, fingers
+
+    joints = []
+    for i in range(1, 7):
+        for cand in (f"{arm}_joint{i}", f"{arm}/joint{i}"):
+            if cand in native_indices:
+                joints.append(cand)
+                break
+        else:
+            matched = next(
+                (
+                    n
+                    for n in native_names
+                    if re.fullmatch(rf"(?:.*[_/])?{re.escape(arm)}[_/]joint{i}", n)
+                ),
+                None,
+            )
+            if matched is None:
+                raise KeyError(f"{arm}_joint{i}")
+            joints.append(matched)
+
+    fingers = []
+    for pair in (
+        (f"{arm}_joint7", f"{arm}_joint8"),
+        (f"{arm}/joint7", f"{arm}/joint8"),
+    ):
+        if all(f in native_indices for f in pair):
+            fingers = list(pair)
+            break
+    if not fingers:
+        fingers = [
+            n
+            for n in native_names
+            if re.fullmatch(
+                rf"(?:.*[_/])?{re.escape(arm)}[_/](?:joint[78]|gripper[_/]joint\d+|finger[_/]joint\d+)",
+                n,
+            )
+            and native_units[native_indices[n]] == "m"
+        ][:2]
+    if not fingers:
+        raise KeyError(f"{arm}_joint7")
+    return joints, fingers
+
+
+def _extract_table_top_z_m(
+    meta: Mapping[str, Any], mounts: Mapping[str, Any] | None = None
+) -> float | None:
+    raw = meta.get("table_top_z_m")
+    if raw is not None:
+        try:
+            val = float(raw)
+            if np.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            pass
+    if isinstance(mounts, Mapping):
+        for entry in mounts.values():
+            if isinstance(entry, Mapping) and entry.get("table_top_z_m") is not None:
+                try:
+                    val = float(entry["table_top_z_m"])
+                    if np.isfinite(val):
+                        return val
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
 def _default_config(
     meta: Mapping[str, Any], mounts: Mapping[str, Any], forward_in_world: Any = None
 ) -> dict:
     robot = meta["robot"]
     definitions = {}
-    native_indices = {name: index for index, name in enumerate(meta["joint_names"])}
+    native_names = list(meta["joint_names"])
+    native_units = list(meta["joint_units"])
+    native_indices = {name: index for index, name in enumerate(native_names)}
     for arm in _ARM_NAMES[robot]:
+        joints, fingers = _resolve_arm_joint_names(
+            native_names, native_indices, native_units, robot, arm
+        )
         if robot == "franka":
             urdf = _MODELS / "panda_arm.urdf"
             base, tip = "panda_link0", "panda_hand"
-            joints = [f"panda_joint{i}" for i in range(1, 8)]
-            fingers = [
-                f
-                for f in ("panda_finger_joint1", "panda_finger_joint2")
-                if f in native_indices
-            ]
-            if not fingers:
-                raise KeyError("panda_finger_joint1")
             offset, rotation = [-2e-6, 0.0, 0.103136], _FRANKA_TCP_QUAT
         else:
             arm_mount = mounts[arm]
@@ -390,21 +517,31 @@ def _default_config(
                 urdf = Path(meta.get("piper_x_urdf") or (_MODELS / "piper_x_arm.urdf"))
                 base, tip = "base_link", "Link6"
             else:
-                urdf = Path(meta["piper_urdf"])
+                urdf = Path(meta.get("piper_urdf") or (_MODELS / "piper_arm.urdf"))
                 base, tip = "arm_base", "link6"
-            joints = [f"{arm}_joint{i}" for i in range(1, 7)]
-            fingers = [f"{arm}_joint7", f"{arm}_joint8"]
-            # Both Piper and Piper-X finger slides are parallel to link6/Link6 X along +Z.
-            offset, rotation = [0.0, 0.0, 0.18], [1, 0, 0, 0]
+            # Calibrated inner contact-pad grasp center for AgileX Piper / Piper-X (0.122 m from link6/Link6).
+            offset, rotation = [0.0, 0.0, 0.122], [1, 0, 0, 0]
+        closed_targets = []
         open_targets = []
         for finger in fingers:
             i = native_indices[finger]
-            lower, upper = meta["action_lower"][i], meta["action_upper"][i]
-            if (lower == 0.0) == (upper == 0.0):
+            lower = float(meta["action_lower"][i])
+            upper = float(meta["action_upper"][i])
+            if not (upper > lower + 1e-5):
                 raise ValueError(
-                    "Default gripper mapping requires zero to be one end of each finger range"
+                    "Default gripper mapping requires finger range > 1e-5 m"
                 )
-            open_targets.append(upper if lower == 0.0 else lower)
+            if abs(upper) >= abs(lower):
+                closed_targets.append(lower)
+                open_targets.append(upper)
+            else:
+                closed_targets.append(upper)
+                open_targets.append(lower)
+        mount_overrides = {
+            k: v
+            for k, v in mounts[arm].items()
+            if k not in ("table_top_z_m", "wrist_camera_arm")
+        }
         definitions[arm] = {
             "urdf": str(urdf),
             "base_link": base,
@@ -412,18 +549,22 @@ def _default_config(
             "joint_names": joints,
             "tcp_xyz_m": offset,
             "tcp_quat_wxyz": rotation,
-            **mounts[arm],
+            **mount_overrides,
             "gripper": {
                 "joint_names": fingers,
-                "closed": [0.0] * len(fingers),
+                "closed": closed_targets,
                 "open": open_targets,
             },
         }
-    return {
+    table_top_z_m = _extract_table_top_z_m(meta, mounts)
+    cfg = {
         "case": meta["case"],
         "forward_in_world": forward_in_world,
         "arms": definitions,
     }
+    if table_top_z_m is not None:
+        cfg["table_top_z_m"] = table_top_z_m
+    return cfg
 
 
 @dataclass(frozen=True)
@@ -514,7 +655,19 @@ class RoboUniverseKinematics:
                 )
         elif sorted(mapped) != list(range(count)):
             raise ValueError("Calibration must map every native joint exactly once")
-        frame = _mounting_frame(models, calibration.get("forward_in_world"))
+        table_top_z_m = calibration.get("table_top_z_m")
+        if table_top_z_m is None:
+            table_top_z_m = _extract_table_top_z_m(meta, meta.get("robot_mounts"))
+        else:
+            try:
+                table_top_z_m = float(table_top_z_m)
+            except (TypeError, ValueError):
+                table_top_z_m = None
+        frame = _mounting_frame(
+            models,
+            calibration.get("forward_in_world"),
+            table_top_z_m=table_top_z_m,
+        )
         return cls(frame, models, lower, upper)
 
     @classmethod
@@ -659,10 +812,76 @@ class RoboUniverseKinematics:
                 target[model.indices] = joints
                 return target
 
+            # Bounded nullspace multi-start restarts strictly within ||q - current||_inf <= 0.65 rad
+            # (up to 4 seeds along nullspace / least-stiff Jacobian singular vectors; never jumps
+            # to distant flipped-elbow branches).
+            dof = len(current)
+            eps = 1e-6
+            f0 = error(current)
+            jac = np.empty((6, dof), dtype=np.float64)
+            for idx_j in range(dof):
+                step_j = eps if current[idx_j] + eps <= upper[idx_j] else -eps
+                q_pert = current.copy()
+                q_pert[idx_j] = np.clip(current[idx_j] + step_j, lower[idx_j], upper[idx_j])
+                dq_j = q_pert[idx_j] - current[idx_j]
+                jac[:, idx_j] = (
+                    (error(q_pert) - f0) / dq_j if abs(dq_j) > 1e-12 else 0.0
+                )
+            try:
+                _, _, vh = np.linalg.svd(jac, full_matrices=True)
+            except np.linalg.LinAlgError:
+                vh = np.eye(dof, dtype=np.float64)
+
+            null_dirs: list[np.ndarray] = []
+            for row_idx in (-1, -2):
+                if abs(row_idx) <= vh.shape[0]:
+                    vec = vh[row_idx].copy()
+                    max_abs = float(np.max(np.abs(vec)))
+                    if max_abs > 1e-9:
+                        null_dirs.append(vec / max_abs)
+            null_seeds: list[np.ndarray] = []
+            if len(null_dirs) >= 1:
+                v1 = null_dirs[0]
+                for scale in (0.35, -0.35):
+                    null_seeds.append(
+                        np.clip(current + scale * v1, local_lo, local_hi)
+                    )
+                if dof >= 7 and len(null_dirs) >= 2:
+                    v2 = null_dirs[1]
+                    for scale in (0.60, -0.60):
+                        null_seeds.append(
+                            np.clip(
+                                current + scale * (0.75 * v1 + 0.25 * v2),
+                                local_lo,
+                                local_hi,
+                            )
+                        )
+                else:
+                    for scale in (0.65, -0.65):
+                        null_seeds.append(
+                            np.clip(current + scale * v1, local_lo, local_hi)
+                        )
+
+            best_null_joints: np.ndarray | None = None
+            best_null_dist = np.inf
+            for seed_q in null_seeds[:4]:
+                cand_q, cand_res = solve(seed_q, local_lo, local_hi)
+                if cand_res.normalized < local_residual.normalized:
+                    local_residual = cand_res
+                if cand_res.within_tolerance:
+                    dist = float(np.linalg.norm(cand_q - current))
+                    if dist < best_null_dist:
+                        best_null_dist = dist
+                        best_null_joints = cand_q
+            if best_null_joints is not None:
+                target = native.copy()
+                target[model.indices] = best_null_joints
+                return target
+
         joints, residual = solve(current, lower, upper)
         best_residual = min(local_residual, residual, key=lambda item: item.normalized)
         if not residual.within_tolerance:
-            # A bounded retry from the limit midpoint can escape a local minimum.
+            # Direct single-shot move() fallback when target lies outside the 0.65 rad local box.
             joints, fallback = solve((lower + upper) / 2, lower, upper)
             if not fallback.within_tolerance:
                 raise NoIKSolution(
@@ -708,7 +927,8 @@ class RoboUniverseKinematics:
                 > _WAYPOINT_JOINT_LIMIT
             ):
                 raise ValueError(
-                    "IK needs a discontinuous joint change. Split the move or choose a different pose."
+                    "IK needs a discontinuous joint change; target pose exceeds continuous "
+                    "joint limits or orientation constraints — choose a reachable pose or adjust orientation."
                 )
             path.append((position, rpy_i, target))
             current = target

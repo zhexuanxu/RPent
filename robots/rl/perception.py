@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import itertools
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -40,6 +42,20 @@ if TYPE_CHECKING:
 Pixel = Annotated[list[int], Field(min_length=2, max_length=2)]
 Step = Annotated[int, Field(ge=0)]
 MIN_REGION_POINTS = 8
+
+_READONLY_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_READONLY_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_readonly_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _READONLY_EXECUTOR
+    if _READONLY_EXECUTOR is None:
+        with _READONLY_EXECUTOR_LOCK:
+            if _READONLY_EXECUTOR is None:
+                _READONLY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="rpent-ro"
+                )
+    return _READONLY_EXECUTOR
 
 
 @dataclass
@@ -204,6 +220,14 @@ class RecordedPerception:
         """Return control options to include in prompts and rollout metadata."""
         return {}
 
+    @property
+    def _perception_lock(self) -> threading.RLock:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._state_lock = lock
+        return lock
+
     def _init_perception(
         self,
         *,
@@ -246,6 +270,7 @@ class RecordedPerception:
         self._masks: dict[str, tuple[int, str, np.ndarray]] = {}
         self._mask_ids = itertools.count(1)
         self._sam_calls = itertools.count(1)
+        self._state_lock = threading.RLock()
 
     def configure_sim2real(
         self,
@@ -549,27 +574,28 @@ class RecordedPerception:
     ) -> tuple[
         int, str, CameraCapture, tuple[int, int], tuple[int, int], dict[str, Any]
     ]:
-        camera = self.cameras[0] if camera is None else camera
-        if camera not in self.cameras:
-            raise ValueError(f"available cameras: {self.cameras}")
-        idx = self.latest_step if step is None else step
-        if not 0 <= idx < len(self._steps):
-            raise ValueError(f"unknown step {step}")
-        snapshot = self._steps[idx]
-        if camera not in snapshot.cameras:
-            if idx != self.latest_step:
-                raise ValueError(
-                    f"No RGB-D capture at step {idx}. Use view_env on the current step."
+        with self._perception_lock:
+            camera = self.cameras[0] if camera is None else camera
+            if camera not in self.cameras:
+                raise ValueError(f"available cameras: {self.cameras}")
+            idx = self.latest_step if step is None else step
+            if not 0 <= idx < len(self._steps):
+                raise ValueError(f"unknown step {step}")
+            snapshot = self._steps[idx]
+            if camera not in snapshot.cameras:
+                if idx != self.latest_step:
+                    raise ValueError(
+                        f"No RGB-D capture at step {idx}. Use view_env on the current step."
+                    )
+                snapshot.cameras[camera] = self._capture_single_view(
+                    camera, snapshot.state, step_idx=idx
                 )
-            snapshot.cameras[camera] = self._capture_single_view(
-                camera, snapshot.state, step_idx=idx
-            )
-        cap = snapshot.cameras[camera]
-        native_shape = cap.shape
-        displayed = self._display_shape(native_shape)
-        metadata = self._frame_metadata(idx, camera)
-        metadata["size"] = list(displayed)
-        return idx, camera, cap, native_shape, displayed, metadata
+            cap = snapshot.cameras[camera]
+            native_shape = cap.shape
+            displayed = self._display_shape(native_shape)
+            metadata = self._frame_metadata(idx, camera)
+            metadata["size"] = list(displayed)
+            return idx, camera, cap, native_shape, displayed, metadata
 
     def _audit_sam(
         self,
@@ -581,37 +607,40 @@ class RecordedPerception:
         result: Any = None,
         error: Exception | None = None,
     ) -> None:
-        if error is not None:
-            self.sam3_service_errors.append(
-                {
-                    "step": step,
-                    "camera": camera,
-                    "error": {"type": type(error).__name__, "message": str(error)},
-                }
-            )
-        if not self.record_artifacts:
-            return
-        name = f"sam3_detection_{next(self._sam_calls)}"
-        data: dict[str, Any] = {
-            "step": step,
-            "camera": camera,
-            "query": query,
-            "min_score": min_score,
-            "category": "service_error" if error is not None else "not_found",
-            "found": False if result is None else result.found,
-            "score": None if result is None else result.score,
-            "box_xyxy": None if result is None else result.box,
-            "reason": None if result is None else result.reason,
-        }
-        if error is not None:
-            data["error"] = {"type": type(error).__name__, "message": str(error)}
-        if result is not None and result.mask is not None:
-            mask_name = f"{name}-mask.png"
-            self._save_artifact(mask_name, result.mask.astype(np.uint8) * 255, step)
-            data.update(mask=mask_name, mask_shape=list(result.mask.shape))
-        if result is not None and result.found:
-            data["category"] = "detected"
-        self._save_artifact(f"{name}.json", data, step)
+        with self._perception_lock:
+            if error is not None:
+                self.sam3_service_errors.append(
+                    {
+                        "step": step,
+                        "camera": camera,
+                        "error": {"type": type(error).__name__, "message": str(error)},
+                    }
+                )
+            if not self.record_artifacts:
+                return
+            name = f"sam3_detection_{next(self._sam_calls)}"
+            data: dict[str, Any] = {
+                "step": step,
+                "camera": camera,
+                "query": query,
+                "min_score": min_score,
+                "category": "service_error" if error is not None else "not_found",
+                "found": False if result is None else result.found,
+                "score": None if result is None else result.score,
+                "box_xyxy": None if result is None else result.box,
+                "reason": None if result is None else result.reason,
+            }
+            if error is not None:
+                data["error"] = {"type": type(error).__name__, "message": str(error)}
+            if result is not None and result.mask is not None:
+                mask_name = f"{name}-mask.png"
+                self._save_artifact(
+                    mask_name, result.mask.astype(np.uint8) * 255, step
+                )
+                data.update(mask=mask_name, mask_shape=list(result.mask.shape))
+            if result is not None and result.found:
+                data["category"] = "detected"
+            self._save_artifact(f"{name}.json", data, step)
 
     @tool(readonly=True)
     def view_env(self, camera: str = "all") -> ToolResult:
@@ -674,12 +703,15 @@ class RecordedPerception:
                 return _error("point outside the image", **metadata)
             point = map_pixel(point, displayed, native_shape)
         depth_shape = cap.depth_shape
-        rgb_only_seg = self.rgb_only_segmentation and depth_shape == (0, 0)
-        if self.has_depth and not rgb_only_seg and depth_shape != native_shape:
+        missing_depth = depth_shape == (0, 0)
+        rgb_only_seg = self.rgb_only_segmentation and missing_depth
+        if self.has_depth and not missing_depth and depth_shape != native_shape:
             raise ValueError("recorded image and depth dimensions differ")
+        with self._perception_lock:
+            raw_png = cap.raw_png()
         try:
             segmentation = self._sam3.segment(
-                cap.raw_png(),
+                raw_png,
                 text_prompt=prompt,
                 point=point,
                 min_score=self._segment_min_score,
@@ -693,10 +725,37 @@ class RecordedPerception:
                 error=exc,
             )
             return _error(f"segmentation_failed: {exc}", **metadata)
+        return self._finalize_segment_result(
+            index=index,
+            camera=camera,
+            cap=cap,
+            native_shape=native_shape,
+            displayed=displayed,
+            metadata=metadata,
+            query={"prompt": prompt, "point": point},
+            segmentation=segmentation,
+            missing_depth=missing_depth,
+            rgb_only_seg=rgb_only_seg,
+        )
+
+    def _finalize_segment_result(
+        self,
+        *,
+        index: int,
+        camera: str,
+        cap: CameraCapture,
+        native_shape: tuple[int, int],
+        displayed: tuple[int, int],
+        metadata: dict[str, Any],
+        query: dict[str, Any],
+        segmentation: Any,
+        missing_depth: bool,
+        rgb_only_seg: bool,
+    ) -> ToolResult:
         self._audit_sam(
             step=index,
             camera=camera,
-            query={"prompt": prompt, "point": point},
+            query=query,
             min_score=self._segment_min_score,
             result=segmentation,
         )
@@ -713,8 +772,9 @@ class RecordedPerception:
             return _error(
                 "SAM3 mask dimensions differ from the selected image", **metadata
             )
-        mask_id = f"m_{index}_{camera}_{next(self._mask_ids)}"
-        self._masks[mask_id] = (index, camera, mask)
+        with self._perception_lock:
+            mask_id = f"m_{index}_{camera}_{next(self._mask_ids)}"
+            self._masks[mask_id] = (index, camera, mask)
         data = dict(metadata)
         data["mask_id"] = mask_id
         native_box = (
@@ -729,6 +789,8 @@ class RecordedPerception:
             data["geometry_unavailable"] = "RGB-only camera"
         elif rgb_only_seg:
             data["geometry_unavailable"] = "RGB-only observation"
+        elif missing_depth:
+            data["geometry_unavailable"] = "missing_depth"
         else:
             s2r = getattr(self, "_sim2real_cfg", None)
             query_mask = (
@@ -746,9 +808,10 @@ class RecordedPerception:
             else:
                 data.update(surface)
         if self.record_artifacts:
-            self._save_artifact(
-                f"{mask_id}.png", _overlay(cap.annotated_rgb, mask), index
-            )
+            with self._perception_lock:
+                self._save_artifact(
+                    f"{mask_id}.png", _overlay(cap.annotated_rgb, mask), index
+                )
         return ToolResult(data=data)
 
     @tool(readonly=True)
@@ -767,20 +830,29 @@ class RecordedPerception:
         Args:
             pixel: [row, col]; requires step.
             box: [row_min, col_min, row_max, col_max], max exclusive; requires step.
-            mask_id: A mask_id from segment; it fixes the step and camera.
-            camera: Named camera for pixel and box; defaults to the overview.
-            step: Observation step for pixel and box.
+            mask_id: A mask_id from segment; it binds the step and camera (omit them or pass matching values).
+            camera: Named camera for pixel and box (optional matching camera for mask_id); defaults to the overview.
+            step: Observation step for pixel and box (optional matching step for mask_id).
             z_range_m: For box or mask, keep points with result-frame z in [low, high].
         """
         if sum(value is not None for value in (pixel, box, mask_id)) != 1:
             return _error("provide exactly one of pixel, box, or mask_id")
         mask = None
         if mask_id is not None:
-            if camera is not None or step is not None:
-                return _error("mask_id fixes the step and camera")
-            if mask_id not in self._masks:
+            with self._perception_lock:
+                entry = self._masks.get(mask_id)
+            if entry is None:
                 return _error(f"unknown mask_id {mask_id}")
-            step, camera, mask = self._masks[mask_id]
+            bound_step, bound_camera, mask = entry
+            if camera is not None and camera != bound_camera:
+                return _error(
+                    f"mask_id {mask_id} belongs to camera {bound_camera!r}, got {camera!r}"
+                )
+            if step is not None and step != bound_step:
+                return _error(
+                    f"mask_id {mask_id} belongs to step {bound_step}, got {step}"
+                )
+            step, camera = bound_step, bound_camera
         elif step is None:
             return _error("pixel and box require step")
         try:
@@ -791,6 +863,8 @@ class RecordedPerception:
             return _error(str(exc))
         if not self.has_depth:
             return _error("Camera has no depth", **metadata)
+        if cap.depth_shape == (0, 0):
+            return _error("missing_depth: recorded view has no depth map", **metadata)
         if cap.depth_shape != native_shape:
             raise ValueError("recorded image and depth dimensions differ")
 
@@ -822,6 +896,335 @@ class RecordedPerception:
                 "world_xyz": [round(float(v), 4) for v in center],
             }
         )
+
+    def execute_readonly_batch_native(
+        self, items: Sequence[tuple[int, str, dict[str, Any]]]
+    ) -> dict[int, ToolResult]:
+        """Execute 1..K native-unit ``segment`` / ``back_project`` calls concurrently.
+
+        Stage 1 (main thread, short lock): resolve views, capture any unrecorded
+        latest-step camera safely on the main thread, and pre-encode raw PNGs.
+        Stage 2 (lock-free): coalesce same-frame text ``segment`` calls via
+        ``segment_queries`` when available and fan out remaining SAM3 / depth
+        back-projection tasks across the shared readonly thread pool.
+        Stage 3 (main thread, short lock): deterministically assign ``mask_id``s
+        and surface geometry in strict ``call_idx`` input order.
+        """
+        from types import SimpleNamespace
+
+        results: dict[int, ToolResult] = {}
+        seg_jobs: list[dict[str, Any]] = []
+        bp_jobs: list[dict[str, Any]] = []
+
+        # Stage 1: Main-thread short-locked view preparation
+        with self._perception_lock:
+            for call_idx, name, args in items:
+                if name == "segment":
+                    prompt = args.get("prompt")
+                    point = args.get("point")
+                    camera = args.get("camera")
+                    step = args.get("step")
+                    if (prompt is None) == (point is None):
+                        results[call_idx] = _error(
+                            "Provide exactly one non-empty prompt or one point [row,col], not both. Correct the query and try again."
+                        )
+                        continue
+                    if prompt is not None and not str(prompt).strip():
+                        results[call_idx] = _error(
+                            "Provide a non-empty object description in prompt, or a point [row,col]."
+                        )
+                        continue
+                    if point is not None and step is None:
+                        results[call_idx] = _error("point requires step")
+                        continue
+                    try:
+                        (
+                            index,
+                            resolved_cam,
+                            cap,
+                            native_shape,
+                            displayed,
+                            metadata,
+                        ) = self._query_view(camera, step)
+                    except ValueError as exc:
+                        results[call_idx] = _error(str(exc))
+                        continue
+                    mapped_point = point
+                    if point is not None:
+                        if not _inside(point, displayed):
+                            results[call_idx] = _error(
+                                "point outside the image", **metadata
+                            )
+                            continue
+                        mapped_point = map_pixel(point, displayed, native_shape)
+                    depth_shape = cap.depth_shape
+                    missing_depth = depth_shape == (0, 0)
+                    rgb_only_seg = self.rgb_only_segmentation and missing_depth
+                    if (
+                        self.has_depth
+                        and not missing_depth
+                        and depth_shape != native_shape
+                    ):
+                        raise ValueError("recorded image and depth dimensions differ")
+                    raw_png = cap.raw_png()
+                    seg_jobs.append(
+                        {
+                            "call_idx": call_idx,
+                            "index": index,
+                            "camera": resolved_cam,
+                            "cap": cap,
+                            "native_shape": native_shape,
+                            "displayed": displayed,
+                            "metadata": metadata,
+                            "raw_png": raw_png,
+                            "prompt": prompt,
+                            "point": mapped_point,
+                            "missing_depth": missing_depth,
+                            "rgb_only_seg": rgb_only_seg,
+                        }
+                    )
+                elif name == "back_project":
+                    pixel = args.get("pixel")
+                    box = args.get("box")
+                    mask_id = args.get("mask_id")
+                    camera = args.get("camera")
+                    step = args.get("step")
+                    z_range_m = args.get("z_range_m")
+                    if sum(v is not None for v in (pixel, box, mask_id)) != 1:
+                        results[call_idx] = _error(
+                            "provide exactly one of pixel, box, or mask_id"
+                        )
+                        continue
+                    mask = None
+                    if mask_id is not None:
+                        entry = self._masks.get(mask_id)
+                        if entry is None:
+                            results[call_idx] = _error(f"unknown mask_id {mask_id}")
+                            continue
+                        bound_step, bound_camera, mask = entry
+                        if camera is not None and camera != bound_camera:
+                            results[call_idx] = _error(
+                                f"mask_id {mask_id} belongs to camera {bound_camera!r}, got {camera!r}"
+                            )
+                            continue
+                        if step is not None and step != bound_step:
+                            results[call_idx] = _error(
+                                f"mask_id {mask_id} belongs to step {bound_step}, got {step}"
+                            )
+                            continue
+                        step, camera = bound_step, bound_camera
+                    elif step is None:
+                        results[call_idx] = _error("pixel and box require step")
+                        continue
+                    try:
+                        (
+                            resolved_step,
+                            resolved_cam,
+                            cap,
+                            native_shape,
+                            displayed,
+                            metadata,
+                        ) = self._query_view(camera, step)
+                    except ValueError as exc:
+                        results[call_idx] = _error(str(exc))
+                        continue
+                    if not self.has_depth:
+                        results[call_idx] = _error("Camera has no depth", **metadata)
+                        continue
+                    if cap.depth_shape == (0, 0):
+                        results[call_idx] = _error(
+                            "missing_depth: recorded view has no depth map", **metadata
+                        )
+                        continue
+                    if cap.depth_shape != native_shape:
+                        raise ValueError("recorded image and depth dimensions differ")
+                    if pixel is not None:
+                        if z_range_m is not None:
+                            results[call_idx] = _error(
+                                "z_range_m applies to box and mask"
+                            )
+                            continue
+                        if not _inside(pixel, displayed):
+                            results[call_idx] = _error(
+                                "pixel outside the image", **metadata
+                            )
+                            continue
+                    elif box is not None and not (
+                        0 <= box[0] < box[2] <= displayed[0]
+                        and 0 <= box[1] < box[3] <= displayed[1]
+                    ):
+                        results[call_idx] = _error(
+                            "box outside the image or empty", **metadata
+                        )
+                        continue
+                    bp_jobs.append(
+                        {
+                            "call_idx": call_idx,
+                            "pixel": pixel,
+                            "box": box,
+                            "mask": mask,
+                            "z_range_m": z_range_m,
+                            "cap": cap,
+                            "native_shape": native_shape,
+                            "displayed": displayed,
+                            "metadata": metadata,
+                        }
+                    )
+                else:
+                    raise ValueError(
+                        f"execute_readonly_batch only accepts readonly measurement tools, got {name!r}"
+                    )
+
+        # Stage 2: Lock-free parallel SAM3 inference & depth back-projection
+        executor = _get_readonly_executor()
+        seg_outcomes: dict[int, tuple[Any, Exception | None]] = {}
+        bp_outcomes: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+
+        has_batch_queries = callable(getattr(self._sam3, "segment_queries", None))
+        same_view_groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        single_seg_jobs: list[dict[str, Any]] = []
+        for job in seg_jobs:
+            p = job["prompt"]
+            if (
+                has_batch_queries
+                and p is not None
+                and job["point"] is None
+                and 1 <= len(str(p).strip()) <= 120
+            ):
+                same_view_groups.setdefault((job["index"], job["camera"]), []).append(
+                    job
+                )
+            else:
+                single_seg_jobs.append(job)
+
+        futures: list[tuple[str, Any, concurrent.futures.Future[Any]]] = []
+        for group in same_view_groups.values():
+            if 2 <= len(group) <= 8:
+                raw_png = group[0]["raw_png"]
+                prompts = [str(g["prompt"]) for g in group]
+                fut = executor.submit(
+                    self._sam3.segment_queries,
+                    raw_png,
+                    prompts,
+                    min_score=self._segment_min_score,
+                )
+                futures.append(("seg_group", group, fut))
+            else:
+                single_seg_jobs.extend(group)
+
+        for job in single_seg_jobs:
+            fut = executor.submit(
+                self._sam3.segment,
+                job["raw_png"],
+                text_prompt=job["prompt"],
+                point=job["point"],
+                min_score=self._segment_min_score,
+            )
+            futures.append(("seg_one", job, fut))
+
+        def _compute_bp(job: dict[str, Any]) -> tuple[np.ndarray, np.ndarray | None]:
+            cap = job["cap"]
+            if job["pixel"] is not None:
+                row, col = map_pixel(
+                    job["pixel"], job["displayed"], job["native_shape"]
+                )
+                samples = cap.sample_pixel(row, col)
+            elif job["box"] is not None:
+                r0, c0, r1, c1 = map_box(
+                    job["box"], job["displayed"], job["native_shape"]
+                )
+                samples = cap.sample_box(r0, c0, r1, c1)
+            else:
+                samples = cap.sample_mask(job["mask"])
+            return self._surface_sample(samples, job["z_range_m"])
+
+        for job in bp_jobs:
+            fut = executor.submit(_compute_bp, job)
+            futures.append(("bp_one", job, fut))
+
+        for kind, payload, fut in futures:
+            if kind == "seg_group":
+                try:
+                    groups = fut.result()
+                except Exception as exc:
+                    for g in payload:
+                        seg_outcomes[g["call_idx"]] = (None, exc)
+                else:
+                    for g, group_res in zip(payload, groups, strict=True):
+                        top = (
+                            group_res[0]
+                            if group_res
+                            else SimpleNamespace(
+                                found=False,
+                                score=None,
+                                box=None,
+                                mask=None,
+                                reason=None,
+                            )
+                        )
+                        seg_outcomes[g["call_idx"]] = (top, None)
+            elif kind == "seg_one":
+                try:
+                    seg_res = fut.result()
+                except Exception as exc:
+                    seg_outcomes[payload["call_idx"]] = (None, exc)
+                else:
+                    seg_outcomes[payload["call_idx"]] = (seg_res, None)
+            else:
+                bp_outcomes[payload["call_idx"]] = fut.result()
+
+        # Stage 3: Main-thread short-locked deterministic ordered commit
+        seg_by_idx = {j["call_idx"]: j for j in seg_jobs}
+        bp_by_idx = {j["call_idx"]: j for j in bp_jobs}
+        with self._perception_lock:
+            for call_idx, name, _ in items:
+                if call_idx in results:
+                    continue
+                if name == "segment":
+                    job = seg_by_idx[call_idx]
+                    seg_res, err = seg_outcomes[call_idx]
+                    query = {"prompt": job["prompt"], "point": job["point"]}
+                    if err is not None:
+                        self._audit_sam(
+                            step=job["index"],
+                            camera=job["camera"],
+                            query=query,
+                            min_score=self._segment_min_score,
+                            error=err,
+                        )
+                        results[call_idx] = _error(
+                            f"segmentation_failed: {err}", **job["metadata"]
+                        )
+                    else:
+                        results[call_idx] = self._finalize_segment_result(
+                            index=job["index"],
+                            camera=job["camera"],
+                            cap=job["cap"],
+                            native_shape=job["native_shape"],
+                            displayed=job["displayed"],
+                            metadata=job["metadata"],
+                            query=query,
+                            segmentation=seg_res,
+                            missing_depth=job["missing_depth"],
+                            rgb_only_seg=job["rgb_only_seg"],
+                        )
+                else:
+                    job = bp_by_idx[call_idx]
+                    points, center = bp_outcomes[call_idx]
+                    needed = 1 if job["pixel"] is not None else MIN_REGION_POINTS
+                    if center is None or len(points) < needed:
+                        results[call_idx] = _error(
+                            f"insufficient depth: {len(points)} valid points",
+                            **job["metadata"],
+                        )
+                    else:
+                        results[call_idx] = ToolResult(
+                            data={
+                                **job["metadata"],
+                                "world_xyz": [round(float(v), 4) for v in center],
+                            }
+                        )
+        return results
 
 
 def _error(message: str, **metadata: Any) -> ToolResult:

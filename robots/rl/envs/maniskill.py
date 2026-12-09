@@ -831,7 +831,7 @@ class ManiSkillArm(CartesianServoMixin):
         self._ik_failed = False
         import itertools
 
-        pos_tol = max(config.position_tolerance_m, 0.006)
+        pos_tol = max(config.position_tolerance_m, 0.010)
         for steps in itertools.count():
             current = self._measure_native()
             action, distance, angle = self._pose_action(current, target, goal)
@@ -1032,10 +1032,41 @@ class ManiSkillRLPrimitives(RecordedPerception):
                 support_surface=self.surface_kind,
             )
         else:
-            mount = transform(self.arms["arm"].mount.pose)
+            arm_obj = self.arms["arm"]
+            mount = transform(arm_obj.mount.pose)
+            base_rotation = mount[:3, :3]
+            agent_uid = str(
+                getattr(getattr(arm_obj, "agent", None), "uid", "")
+                or getattr(
+                    getattr(
+                        getattr(
+                            getattr(getattr(self, "env", None), "scene", None),
+                            "unwrapped",
+                            None,
+                        ),
+                        "agent",
+                        None,
+                    ),
+                    "uid",
+                    "",
+                )
+                or getattr(
+                    getattr(
+                        getattr(getattr(self, "scene", None), "unwrapped", None),
+                        "agent",
+                        None,
+                    ),
+                    "uid",
+                    "",
+                )
+            ).lower()
+            if agent_uid.startswith("so100"):
+                base_rotation = (
+                    base_rotation @ Rotation.from_euler("z", -np.pi / 2).as_matrix()
+                )
             calibration = {
                 "base_xyz": mount[:3, 3],
-                "base_rotation": mount[:3, :3],
+                "base_rotation": base_rotation,
                 f"{self.surface_kind}_top_xyz": self.surface,
             }
         calibration["tcp"] = (

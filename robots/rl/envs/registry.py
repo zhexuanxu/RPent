@@ -758,6 +758,7 @@ class RoboUniverseBackend(WorkerBackend):
         return {
             "joint_target_ticks": task.get("joint_target_ticks", 1),
             "confirm_finish": task.get("confirm_finish", False),
+            "require_rgbd_cartesian": bool(task.get("require_rgbd_cartesian", False)),
         }
 
     def extract_init_state_id(self, task: dict[str, Any], env: Any) -> int:
@@ -937,7 +938,7 @@ for _spec in (
         resize_policy="always",
         action_kind="dynamic",
         gpu_mode="cuda",
-        default_vram_policy_gb=(10.0, 8.0),
+        default_vram_policy_gb=(3.5, 3.5),
         primitives_module="robots.rl.envs.robouniverse",
         primitives_cls_name="RoboUniverseRLPrimitives",
         backend_cls=RoboUniverseBackend,

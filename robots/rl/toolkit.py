@@ -377,6 +377,10 @@ class PositionMoveAction(BaseModel):
     xyz: Vector3 = Field(
         description="Absolute grasp TCP xyz in the selected world frame, metres."
     )
+    orientation_rpy: None = Field(
+        default=None,
+        description="Fixed wrist orientation; omit or pass null.",
+    )
 
 
 PositionAction = Annotated[
@@ -506,10 +510,20 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
         instructions = (
             (prompts / "robopaint_general.md").read_text(encoding="utf-8").strip()
         )
+        raw_batch = variables.get("max_actions_per_call")
+        batch_limit = _action_limit(
+            "robopaint", None if raw_batch is None else int(raw_batch)  # type: ignore[arg-type]
+        )
+        waypoint_pack = (
+            f"Pack 8 to {batch_limit} waypoints into each batch."
+            if batch_limit >= 8
+            else f"Pack up to {batch_limit} waypoints into each batch."
+        )
         return CENTIMETERS.description(
             instructions.format(
                 steps=variables.get("max_steps_per_attempt", 96),
-                batch=variables.get("max_actions_per_call", PAINT_MAX_WAYPOINTS),
+                batch=batch_limit,
+                waypoint_pack=waypoint_pack,
                 reasoning=(
                     _REASONING_GUIDANCE
                     if variables.get("reasoning", True)
@@ -527,6 +541,18 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
         names.append("orientation_cheatsheet.md")
     names.extend([f"{environment}_general.md", "episode.md"])
     sections = [(prompts / name).read_text().strip() for name in names]
+    raw_max_parallel = variables.get("max_parallel_read_calls")
+    max_parallel_read = (
+        8 if raw_max_parallel is None else max(1, int(raw_max_parallel))  # type: ignore[arg-type]
+    )
+    if max_parallel_read > 1:
+        sections[-1] = sections[-1].replace(
+            "Emit exactly one tool call per reply.",
+            f"Call execute_actions, view_env, or any termination tool alone as the single tool call in a reply. "
+            f"Read-only measurements (segment and back_project) on already-displayed (step, camera) views may be "
+            f"batched up to {max_parallel_read} calls in one reply; any back_project(mask_id=...) in a batch must "
+            f"reference a mask_id returned in an earlier turn—never guess a mask_id in the same turn as segment.",
+        )
     if not variables.get("reasoning", True):
         sections[-1] = sections[-1].replace(
             _REASONING_GUIDANCE,
@@ -539,8 +565,8 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> str:
     ]
     if variables.get("include_jaw_mm", False):
         action_lines.append(
-            "jaw_mm reports the measured physical inner clearance between the two gripper pads in millimetres; "
-            "compare it with object size_xyz_cm to help judge whether an object is held."
+            "jaw_mm reports the measured physical inner clearance between the two gripper pads in millimetres (10 mm = 1 cm); "
+            "compare jaw_mm (in mm) against object size_xyz_cm (in cm) after converting to the same unit to help judge whether an object is held."
         )
     sections.append(" ".join(action_lines))
     return CENTIMETERS.description("\n\n".join(sections), strip_examples=False)
@@ -879,13 +905,86 @@ class RLToolkit(Toolkit):
         if self.solved() and self._native_success_seconds is None:
             self._native_success_seconds = time.perf_counter() - self._started
         elapsed = time.perf_counter() - started
-        timings = self.workflow_stats.setdefault("tool_seconds_by_name", {})
-        timings[name] = timings.get(name, 0.0) + elapsed
-        if name in {"segment", "back_project"}:
-            self.workflow_stats["perception_seconds"] += elapsed
-        result = self._model_feedback(result)
+        with self._primitives._perception_lock:
+            timings = self.workflow_stats.setdefault("tool_seconds_by_name", {})
+            timings[name] = timings.get(name, 0.0) + elapsed
+            if name in {"segment", "back_project"}:
+                self.workflow_stats["perception_seconds"] += elapsed
+            result = self._model_feedback(result)
         self._count_images(result)
         return result
+
+    def execute_readonly_batch(
+        self, calls: Sequence[tuple[str, dict[str, Any]]]
+    ) -> list[ToolResult]:
+        """Execute 1..K readonly measurement calls (``segment`` / ``back_project``) concurrently."""
+        for name, _ in calls:
+            if name not in {"segment", "back_project"}:
+                raise ValueError(
+                    "execute_readonly_batch only accepts readonly measurement tools"
+                )
+        if not calls:
+            return []
+        if len(calls) == 1:
+            return [self.execute_tool(calls[0][0], calls[0][1])]
+
+        started = time.perf_counter()
+        results: list[ToolResult | None] = [None] * len(calls)
+        valid_items: list[tuple[int, str, dict[str, Any]]] = []
+        native_joints = self._primitives.native_joint_actions
+
+        for idx, (name, input_dict) in enumerate(calls):
+            declaration = self._tools.get(name)
+            if declaration is None:
+                results[idx] = super().execute_tool(name, input_dict)
+                continue
+            try:
+                parameters = declaration.validate_arguments(input_dict)
+                arguments = {
+                    field: getattr(parameters, field)
+                    for field in type(parameters).model_fields
+                }
+                validate_relations(name, arguments)
+                native_args = (
+                    arguments
+                    if native_joints
+                    else CENTIMETERS.payload(arguments, to_model=False)
+                )
+            except (ValueError, TypeError) as exc:
+                hint = argument_hint(
+                    name,
+                    self.environment,
+                    max_actions_per_call=self.max_actions_per_call,
+                )
+                results[idx] = ToolResult(
+                    data={"error": str(exc)},
+                    model_text=(
+                        f"Invalid {name} arguments: {exc}. "
+                        f"{hint} "
+                        "No tool executed; correct the arguments and try again."
+                    ),
+                )
+            else:
+                valid_items.append((idx, name, native_args))
+
+        if valid_items:
+            native_results = self._primitives.execute_readonly_batch_native(valid_items)
+            for idx, res in native_results.items():
+                results[idx] = res
+
+        elapsed = time.perf_counter() - started
+        per_call_elapsed = elapsed / max(1, len(calls))
+        final_results: list[ToolResult] = []
+        with self._primitives._perception_lock:
+            timings = self.workflow_stats.setdefault("tool_seconds_by_name", {})
+            for (name, _), res in zip(calls, results, strict=True):
+                assert res is not None
+                timings[name] = timings.get(name, 0.0) + per_call_elapsed
+                res = self._model_feedback(res)
+                self._count_images(res)
+                final_results.append(res)
+            self.workflow_stats["perception_seconds"] += elapsed
+        return final_results
 
     def _count_images(self, result: ToolResult) -> None:
         with self._images_lock:

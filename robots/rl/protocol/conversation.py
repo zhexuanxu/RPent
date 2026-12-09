@@ -49,7 +49,12 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 from PIL import Image
 
-from robots.rl.protocol.validation import argument_hint, validate_relations
+from robots.rl.protocol.validation import (
+    argument_hint,
+    validate_relations,
+)
+
+READONLY_MEASUREMENT_TOOLS: frozenset[str] = frozenset({"segment", "back_project"})
 
 TOOL_RESPONSE_OPEN = "<tool_response>\n"
 TOOL_RESPONSE_CLOSE = "\n</tool_response>"
@@ -309,12 +314,152 @@ def _materialize_openai_wire(msg: LogicalMessage) -> list[dict[str, Any]]:
     return out
 
 
+def validate_tool_calls_batch(
+    calls: Sequence[dict[str, Any]],
+    tool_schemas: Mapping[str, dict[str, Any]],
+    environment: str,
+    *,
+    max_parallel_read_calls: int = 8,
+    seen_views: set[tuple[int, str]] | None = None,
+    known_mask_ids: Mapping[str, tuple[int, str]] | None = None,
+    latest_step: int = 0,
+    default_camera: str | None = None,
+    enforce_seen_views: bool = False,
+) -> tuple[str | None, str | None, list[dict[str, Any]] | None]:
+    """Atomically validate 1..K tool calls under the 3-tier parallel tool protocol.
+
+    Returns ``(error_kind, error_message, validated_args_list)``. If any call in
+    ``calls`` fails tier, schema, relational, ``seen_views``, or ``known_mask_ids``
+    validation, the entire batch fails with ``validated_args_list = None`` without
+    mutating any conversation state.
+    """
+    if not calls:
+        return None, None, None
+    if len(calls) > 1:
+        if max_parallel_read_calls <= 1:
+            return (
+                "tool_parallel_violation",
+                "Use one tool call per response. No tool executed.",
+                None,
+            )
+        names = [str(call.get("name") or "") for call in calls]
+        if not all(name in READONLY_MEASUREMENT_TOOLS for name in names):
+            return (
+                "tool_parallel_violation",
+                "Only read-only measurement tools (segment and back_project) may be "
+                "batched in one turn; call view_env, execute_actions, or termination "
+                "tools alone. No tool executed.",
+                None,
+            )
+        if len(calls) > max_parallel_read_calls:
+            return (
+                "tool_parallel_violation",
+                f"At most {max_parallel_read_calls} parallel read-only calls are "
+                f"allowed per turn (got {len(calls)}). No tool executed.",
+                None,
+            )
+
+    validated_list: list[dict[str, Any]] = []
+    for call in calls:
+        name = str(call.get("name") or "")
+        if not name or name not in tool_schemas:
+            return "tool_name", f"Unknown tool name: {name}. No tool executed.", None
+        raw_args = call.get("arguments")
+        try:
+            arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            if not isinstance(arguments, dict):
+                raise ValueError("tool arguments must be a JSON object")
+            # Reject NaN / Infinity which Python json.loads accepts by default.
+            json.dumps(arguments, allow_nan=False)
+            errors = list(
+                Draft202012Validator(tool_schemas[name]).iter_errors(arguments)
+            )
+            if errors:
+                error = errors[0]
+                location = ".".join(str(item) for item in error.absolute_path)
+                raise ValueError(f"{location or name}: {error.message}")
+            validate_relations(name, arguments)
+        except (AssertionError, ValueError, TypeError, IndexError) as exc:
+            properties = tool_schemas[name].get("properties", {})
+            limit = properties.get("actions", {}).get("maxItems")
+            hint = argument_hint(name, environment, max_actions_per_call=limit)
+            return (
+                "tool_arguments",
+                f"Invalid tool arguments: {exc}. {hint} No tool executed.",
+                None,
+            )
+
+        if name == "segment":
+            if enforce_seen_views and seen_views is not None:
+                raw_step = arguments.get("step")
+                raw_cam = arguments.get("camera")
+                target_step = latest_step if raw_step is None else int(raw_step)
+                target_cam = default_camera if raw_cam is None else str(raw_cam)
+                if target_cam is not None and (target_step, target_cam) not in seen_views:
+                    return (
+                        "tool_unseen_view",
+                        f"View (step={target_step}, camera={target_cam!r}) has not been "
+                        "displayed yet. Request it with view_env or execute_actions(..., observe=...) "
+                        "before measuring. No tool executed.",
+                        None,
+                    )
+        elif name == "back_project":
+            mid = arguments.get("mask_id")
+            if mid is not None:
+                if known_mask_ids is not None:
+                    if mid not in known_mask_ids:
+                        return (
+                            "tool_unknown_mask_id",
+                            f"Unknown mask_id {mid!r}. Only reference a mask_id returned "
+                            "by segment in an earlier turn (never guess a mask_id in the same turn). "
+                            "No tool executed.",
+                            None,
+                        )
+                    bound_step, bound_cam = known_mask_ids[mid]
+                    raw_cam = arguments.get("camera")
+                    raw_step = arguments.get("step")
+                    if raw_cam is not None and str(raw_cam) != bound_cam:
+                        return (
+                            "tool_arguments",
+                            f"Invalid tool arguments: mask_id {mid!r} belongs to camera "
+                            f"{bound_cam!r}, got {raw_cam!r}. No tool executed.",
+                            None,
+                        )
+                    if raw_step is not None and int(raw_step) != bound_step:
+                        return (
+                            "tool_arguments",
+                            f"Invalid tool arguments: mask_id {mid!r} belongs to step "
+                            f"{bound_step}, got {raw_step}. No tool executed.",
+                            None,
+                        )
+            else:
+                if enforce_seen_views and seen_views is not None:
+                    raw_step = arguments.get("step")
+                    raw_cam = arguments.get("camera")
+                    target_step = latest_step if raw_step is None else int(raw_step)
+                    target_cam = default_camera if raw_cam is None else str(raw_cam)
+                    if (
+                        target_cam is not None
+                        and (target_step, target_cam) not in seen_views
+                    ):
+                        return (
+                            "tool_unseen_view",
+                            f"View (step={target_step}, camera={target_cam!r}) has not been "
+                            "displayed yet. Request it with view_env or execute_actions(..., observe=...) "
+                            "before measuring. No tool executed.",
+                            None,
+                        )
+
+        validated_list.append(arguments)
+    return None, None, validated_list
+
+
 def validate_tool_calls(
     calls: Sequence[dict[str, Any]],
     tool_schemas: Mapping[str, dict[str, Any]],
     environment: str,
 ) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """Validate one turn's parsed tool calls exactly like WorkflowCapability.
+    """Validate one turn's single parsed tool call (backwards-compatible single-call contract).
 
     Returns ``(error_kind, error_message, parsed_arguments)``.
     When ``error_kind is None`` and ``calls`` is non-empty, ``parsed_arguments``
@@ -328,33 +473,16 @@ def validate_tool_calls(
             "Use one tool call per response. No tool executed.",
             None,
         )
-    call = calls[0]
-    name = call["name"]
-    if name not in tool_schemas:
-        return "tool_name", f"Unknown tool name: {name}. No tool executed.", None
-    raw_args = call["arguments"]
-    try:
-        arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-        if not isinstance(arguments, dict):
-            raise ValueError("tool arguments must be a JSON object")
-        # Reject NaN / Infinity which Python json.loads accepts by default.
-        json.dumps(arguments, allow_nan=False)
-        errors = list(Draft202012Validator(tool_schemas[name]).iter_errors(arguments))
-        if errors:
-            error = errors[0]
-            location = ".".join(str(item) for item in error.absolute_path)
-            raise ValueError(f"{location or name}: {error.message}")
-        validate_relations(name, arguments)
-    except (AssertionError, ValueError, TypeError, IndexError) as exc:
-        properties = tool_schemas[name].get("properties", {})
-        limit = properties.get("actions", {}).get("maxItems")
-        hint = argument_hint(name, environment, max_actions_per_call=limit)
-        return (
-            "tool_arguments",
-            f"Invalid tool arguments: {exc}. {hint} No tool executed.",
-            None,
-        )
-    return None, None, arguments
+    err_kind, err_msg, args_list = validate_tool_calls_batch(
+        calls,
+        tool_schemas,
+        environment,
+        max_parallel_read_calls=1,
+        enforce_seen_views=False,
+    )
+    if err_kind is not None or not args_list:
+        return err_kind, err_msg, None
+    return None, None, args_list[0]
 
 
 @dataclass(frozen=True)
@@ -550,6 +678,9 @@ class EpisodeConversation:
     environment: str
     compaction: CompactionConfig | None = None
     max_output_retries: int = 1
+    max_episode_output_retries: int | None = None
+    max_parallel_read_calls: int = 8
+    enforce_seen_views: bool | None = None
     initial_images: Sequence[bytes] = ()
     initial_image_cameras: Sequence[str] = ()
     record_history: bool = True
@@ -559,6 +690,14 @@ class EpisodeConversation:
     output_retries: int = 0
 
     def __post_init__(self) -> None:
+        if self.max_episode_output_retries is not None:
+            self.max_output_retries = int(self.max_episode_output_retries)
+        else:
+            self.max_output_retries = int(self.max_output_retries)
+        if self.max_output_retries < 0:
+            raise ValueError("max_output_retries must be >= 0")
+        self.max_episode_output_retries = self.max_output_retries
+        self.max_parallel_read_calls = max(1, int(self.max_parallel_read_calls))
         self._tool_schemas = {
             t["function"]["name"]: t["function"]["parameters"]
             for t in self.tools
@@ -578,12 +717,72 @@ class EpisodeConversation:
         if self.record_history and not self.full_messages:
             self.full_messages = list(self.messages)
 
+        # Initialize causal view & mask tracking state machine.
+        s0 = 0
+        parsed_opening: dict[str, Any] = {}
+        try:
+            loaded = json.loads(self.initial_observation_text)
+            if isinstance(loaded, dict):
+                parsed_opening = loaded
+        except Exception:
+            parsed_opening = {}
+        if isinstance(parsed_opening.get("step"), int):
+            s0 = int(parsed_opening["step"])
+        elif isinstance(parsed_opening.get("state"), dict) and isinstance(
+            parsed_opening["state"].get("step"), int
+        ):
+            s0 = int(parsed_opening["state"]["step"])
+        opening_cams: list[str] = []
+        if self.initial_image_cameras:
+            opening_cams = [str(c) for c in self.initial_image_cameras if c]
+        elif isinstance(parsed_opening.get("images"), list):
+            opening_cams = [
+                str(item["camera"])
+                for item in parsed_opening["images"]
+                if isinstance(item, dict) and item.get("camera")
+            ]
+        opening_phys_cams = [c for c in opening_cams if c != "reference"]
+        self.default_camera: str | None = self._infer_default_camera(opening_phys_cams)
+        self.latest_step: int = s0
+        self.seen_views: set[tuple[int, str]] = {
+            (s0, cam) for cam in opening_phys_cams
+        }
+        self.known_mask_ids: dict[str, tuple[int, str]] = {}
+        if self.enforce_seen_views is None:
+            self._seen_views_active: bool = bool(opening_phys_cams)
+        else:
+            self._seen_views_active = bool(self.enforce_seen_views)
+
         # Compaction-chain tracking (mirrors RLinf AppendOnlyHistory.chain_id).
         self._completed_chains: list[dict[str, Any]] = []
         self._chain_prefix_logical_count: int = len(self.messages)
         self._chain_compaction_event_idx: int | None = None
         self._chain_turn_indices: list[int] = []
         self._total_assistant_turns: int = 0
+
+    def _infer_default_camera(self, opening_cameras: Sequence[str]) -> str | None:
+        excluded = {None, "all", "none", "reference"}
+        for tool_name, prop_name in (
+            ("segment", "camera"),
+            ("back_project", "camera"),
+            ("view_env", "camera"),
+            ("execute_actions", "observe"),
+        ):
+            schema = self._tool_schemas.get(tool_name)
+            if not isinstance(schema, dict):
+                continue
+            props = schema.get("properties")
+            if not isinstance(props, dict):
+                continue
+            prop = props.get(prop_name)
+            if not isinstance(prop, dict):
+                continue
+            enum_vals = prop.get("enum")
+            if isinstance(enum_vals, list):
+                for val in enum_vals:
+                    if isinstance(val, str) and val not in excluded:
+                        return val
+        return opening_cameras[0] if opening_cameras else None
 
     def images(self) -> list[bytes]:
         """Return all raw binary PNG images across active messages in order."""
@@ -867,7 +1066,7 @@ class EpisodeConversation:
         text: str,
         images: Sequence[bytes] = (),
     ) -> None:
-        self.output_retries = 0
+        self._commit_tool_result_state(tool_name=tool_name, text=text, images=images)
         msg = tool_return_message(
             tool_name=tool_name,
             tool_call_id=tool_call_id,
@@ -878,6 +1077,68 @@ class EpisodeConversation:
         if self.record_history:
             self.full_messages.append(msg)
 
+    def _commit_tool_result_state(
+        self,
+        *,
+        tool_name: str,
+        text: str,
+        images: Sequence[bytes] = (),
+    ) -> None:
+        try:
+            data = json.loads(text)
+        except Exception:
+            return
+        if not isinstance(data, dict) or data.get("error"):
+            return
+        if tool_name == "view_env":
+            obs_step = data.get("step")
+            if isinstance(obs_step, int):
+                self.latest_step = int(obs_step)
+                for item in data.get("images") or ():
+                    if isinstance(item, dict) and item.get("camera"):
+                        cam = str(item["camera"])
+                        if cam != "reference":
+                            self.seen_views.add((self.latest_step, cam))
+                            if self.enforce_seen_views is None:
+                                self._seen_views_active = True
+        elif tool_name == "execute_actions":
+            final_state = data.get("final_state")
+            if isinstance(final_state, dict) and isinstance(
+                final_state.get("step"), int
+            ):
+                self.latest_step = int(final_state["step"])
+            elif isinstance(data.get("step"), int):
+                self.latest_step = int(data["step"])
+            obs = data.get("observation")
+            if isinstance(obs, dict):
+                obs_step = (
+                    int(obs["step"])
+                    if isinstance(obs.get("step"), int)
+                    else self.latest_step
+                )
+                self.latest_step = obs_step
+                for item in obs.get("images") or ():
+                    if isinstance(item, dict) and item.get("camera"):
+                        cam = str(item["camera"])
+                        if cam != "reference":
+                            self.seen_views.add((obs_step, cam))
+                            if self.enforce_seen_views is None:
+                                self._seen_views_active = True
+        elif tool_name == "segment":
+            mid = data.get("mask_id")
+            if isinstance(mid, str) and mid:
+                raw_step = data.get("step")
+                raw_cam = data.get("camera")
+                m_step = (
+                    int(raw_step) if isinstance(raw_step, int) else self.latest_step
+                )
+                m_cam = (
+                    str(raw_cam)
+                    if isinstance(raw_cam, str) and raw_cam
+                    else (self.default_camera or "")
+                )
+                self.known_mask_ids[mid] = (m_step, m_cam)
+
     def append_retry_feedback(self, feedback: str) -> None:
         """Append the retry prompt to the live and recorded episode histories."""
         message = retry_message(feedback)
@@ -885,21 +1146,47 @@ class EpisodeConversation:
         if self.record_history:
             self.full_messages.append(message)
 
-    def validate_or_retry(
-        self, calls: Sequence[dict[str, Any]]
-    ) -> tuple[str | None, str | None, dict[str, Any] | None, bool]:
-        """Validate calls; append retry feedback if within retry budget.
-
-        Returns ``(error_kind, error_msg, arguments, should_retry)``.
-        """
-        err_kind, err_msg, args = validate_tool_calls(
-            calls, self._tool_schemas, self.environment
-        )
-        if err_kind is None:
-            self.output_retries = 0
-            return None, None, args, False
+    def record_protocol_error_or_retry(
+        self, err_kind: str, err_msg: str
+    ) -> tuple[str, str, None, bool]:
+        """Increment monotonic episode-wide retry counter and append feedback if within budget."""
         self.output_retries += 1
         if self.output_retries <= self.max_output_retries:
-            self.append_retry_feedback(err_msg or "")
+            self.append_retry_feedback(err_msg)
             return err_kind, err_msg, None, True
         return err_kind, err_msg, None, False
+
+    def validate_or_retry_batch(
+        self, calls: Sequence[dict[str, Any]]
+    ) -> tuple[str | None, str | None, list[dict[str, Any]] | None, bool]:
+        """Validate 1..K calls under the 3-tier protocol; append retry feedback if within budget."""
+        enforce_masks = (
+            self._seen_views_active
+            or bool(self.known_mask_ids)
+            or len(calls) > 1
+        )
+        err_kind, err_msg, args_list = validate_tool_calls_batch(
+            calls,
+            self._tool_schemas,
+            self.environment,
+            max_parallel_read_calls=self.max_parallel_read_calls,
+            seen_views=self.seen_views,
+            known_mask_ids=self.known_mask_ids if enforce_masks else None,
+            latest_step=self.latest_step,
+            default_camera=self.default_camera,
+            enforce_seen_views=self._seen_views_active,
+        )
+        if err_kind is None:
+            return None, None, args_list, False
+        return self.record_protocol_error_or_retry(err_kind, err_msg or "")
+
+    def validate_or_retry(
+        self, calls: Sequence[dict[str, Any]]
+    ) -> tuple[str | None, str | None, Any, bool]:
+        """Validate calls; returns a single dict when ``len(calls) == 1`` for backwards compatibility."""
+        err_kind, err_msg, args_list, should_retry = self.validate_or_retry_batch(calls)
+        if err_kind is not None or args_list is None:
+            return err_kind, err_msg, None, should_retry
+        if len(args_list) == 1:
+            return None, None, args_list[0], False
+        return None, None, args_list, False

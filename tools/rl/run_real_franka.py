@@ -53,7 +53,6 @@ from robots.rl.envs.real_franka_common import (
 from robots.rl.protocol.conversation import (
     CompactionConfig,
     EpisodeConversation,
-    retry_message,
 )
 from robots.rl.sft.llm_client import split_inline_thinking
 from robots.rl.sft.rollout import _normalize_tool_calls_for_turn
@@ -268,6 +267,7 @@ def _call_vlm(
     temperature: float,
     top_p: float,
     max_tokens: int,
+    parallel_tool_calls: bool = True,
     api_key: str | None = None,
 ) -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
@@ -277,6 +277,7 @@ def _call_vlm(
         "model": model_name,
         "messages": messages,
         "tools": tools,
+        "parallel_tool_calls": bool(parallel_tool_calls),
         "temperature": temperature,
         "top_p": top_p,
         "max_tokens": max_tokens,
@@ -376,6 +377,8 @@ def run_real_episode(
 ) -> dict[str, Any]:
     inf = cfg.get("inference", {})
     max_turns = int(max_turns_override or inf.get("max_turns", 40))
+    max_output_retries = int(inf.get("max_output_retries", 1))
+    max_parallel_read_calls = int(inf.get("max_parallel_read_calls", 8))
     toolkit = build_toolkit_from_config(
         cfg,
         task=task,
@@ -387,6 +390,7 @@ def run_real_episode(
         toolkit.environment,
         reasoning=toolkit.reasoning,
         max_actions_per_call=toolkit.max_actions_per_call,
+        max_parallel_read_calls=max_parallel_read_calls,
         include_jaw_mm=toolkit.include_jaw_mm,
     )
     tools = openai_tool_schemas(toolkit.list_tools())
@@ -400,6 +404,8 @@ def run_real_episode(
         initial_observation_text=init_obs.to_text(),
         tools=tools,
         environment=toolkit.environment,
+        max_output_retries=max_output_retries,
+        max_parallel_read_calls=max_parallel_read_calls,
         initial_images=list(init_obs.images),
         initial_image_cameras=init_cameras,
         compaction=CompactionConfig(
@@ -454,6 +460,7 @@ def run_real_episode(
                     temperature=float(inf.get("temperature", 0.2)),
                     top_p=float(inf.get("top_p", 0.95)),
                     max_tokens=int(inf.get("max_tokens", 4096)),
+                    parallel_tool_calls=bool(max_parallel_read_calls > 1),
                     api_key=api_key,
                 )
                 msg = resp["choices"][0]["message"]
@@ -471,16 +478,29 @@ def run_real_episode(
                     tool_calls=wire_calls or None,
                 )
                 if not parsed_calls:
-                    r_msg = retry_message(
-                        "No tool call was produced. Call view_env, segment, "
-                        "back_project, or execute_actions to continue."
-                    )
-                    conv.messages.append(r_msg)
-                    if conv.record_history:
-                        conv.full_messages.append(r_msg)
-                    continue
+                    from robots.rl.protocol.validation import classify_empty_tool_calls
 
-                for call in parsed_calls:
+                    err_kind, _, err_msg = classify_empty_tool_calls(
+                        raw_content, thinking_enabled=False
+                    )
+                    _, _, _, should_retry = conv.record_protocol_error_or_retry(
+                        err_kind, err_msg
+                    )
+                    if should_retry:
+                        continue
+                    stop_reason = err_kind
+                    break
+
+                err_kind, err_msg, args_list, should_retry = (
+                    conv.validate_or_retry_batch(parsed_calls)
+                )
+                if err_kind is not None or args_list is None:
+                    if should_retry:
+                        continue
+                    stop_reason = err_kind or "tool_arguments"
+                    break
+
+                if len(parsed_calls) > 1:
                     ev = monitor.poll()
                     if ev is not None:
                         toolkit._primitives.mark_operator_complete(
@@ -488,18 +508,34 @@ def run_real_episode(
                         )
                         stop_reason = f"operator_{ev}"
                         break
-                    args = call["arguments"]
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args) if args.strip() else {}
-                        except json.JSONDecodeError as exc:
-                            conv.append_tool_result(
-                                tool_call_id=call["id"],
-                                tool_name=call["name"],
-                                text=json.dumps({"error": f"Invalid JSON: {exc}"}),
-                                images=[],
-                            )
-                            continue
+                    for call, args in zip(parsed_calls, args_list, strict=True):
+                        print(
+                            f"[Turn {turns_run}] tool={call['name']} args={json.dumps(args)}",
+                            flush=True,
+                        )
+                    batch_results = toolkit.execute_readonly_batch(
+                        [
+                            (c["name"], a)
+                            for c, a in zip(parsed_calls, args_list, strict=True)
+                        ]
+                    )
+                    for call, tool_res in zip(parsed_calls, batch_results, strict=True):
+                        conv.append_tool_result(
+                            tool_call_id=call["id"],
+                            tool_name=call["name"],
+                            text=tool_res.to_text(),
+                            images=list(tool_res.images),
+                        )
+                else:
+                    call = parsed_calls[0]
+                    args = args_list[0]
+                    ev = monitor.poll()
+                    if ev is not None:
+                        toolkit._primitives.mark_operator_complete(
+                            success=(ev == "success")
+                        )
+                        stop_reason = f"operator_{ev}"
+                        break
                     print(
                         f"[Turn {turns_run}] tool={call['name']} args={json.dumps(args)}",
                         flush=True,

@@ -110,6 +110,9 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
         self._status = motion["status"]
         self.env_steps = int(self._status["step"])
         self._success |= bool(self._status["success"])
+        if self._status.get("env_end_reason") == "physics_diverged":
+            self._progress_score = 0.0
+            return
         raw_score = self._status.get("score")
         if raw_score is not None:
             try:
@@ -119,11 +122,26 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
             except (TypeError, ValueError):
                 pass
 
+    def _abnormally_terminated(self) -> bool:
+        if self._success:
+            return False
+        if self.infrastructure_error is not None:
+            return True
+        if self._status.get("env_end_reason") == "physics_diverged":
+            return True
+        return bool(self._status.get("terminated")) and not bool(
+            self._status.get("truncated")
+        )
+
     def native_success(self) -> bool:
         return self._success
 
     def progress(self) -> float | None:
-        return 1.0 if self._success else self._progress_score
+        if self._success:
+            return 1.0
+        if self._abnormally_terminated():
+            return 0.0
+        return self._progress_score
 
     @property
     def ended(self) -> bool:
@@ -170,7 +188,10 @@ class RoboLabRLPrimitives(CartesianServoMixin, RecordedPerception):
 
     def terminal_flags(self, state: dict[str, Any]) -> dict[str, bool]:
         """Combine the simulator verdict and the toolkit step budget."""
-        terminated = self.native_success()
+        is_diverged = self._status.get("env_end_reason") == "physics_diverged"
+        terminated = self.native_success() or (
+            self._abnormally_terminated() and not is_diverged
+        )
         truncated = not terminated and (
             bool(state.get("truncated")) or self.env_steps >= self._max_episode_steps
         )

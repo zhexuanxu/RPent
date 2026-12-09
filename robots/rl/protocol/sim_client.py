@@ -20,11 +20,16 @@ import asyncio
 import base64
 import json
 import random
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
-from robots.rl.protocol.wire import BINARY_EXECUTE_MEDIA_TYPE, unpack_execute_response
+from robots.rl.protocol.wire import (
+    BINARY_EXECUTE_MEDIA_TYPE,
+    unpack_execute_batch_response,
+    unpack_execute_response,
+)
 
 
 class SimPoolClientError(RuntimeError):
@@ -91,6 +96,32 @@ def _decode_response(
         ) from exc
 
 
+def _decode_batch_response(
+    resp: httpx.Response, *, kind: str
+) -> list[tuple[dict[str, Any], list[bytes]]]:
+    if resp.status_code >= 400:
+        _decode_response(resp, kind=kind)
+    try:
+        if BINARY_EXECUTE_MEDIA_TYPE in resp.headers.get("content-type", ""):
+            return unpack_execute_batch_response(resp.content)
+        data = resp.json()
+        raw_results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(raw_results, list):
+            raise ValueError("expected batch 'results' list")
+        decoded: list[tuple[dict[str, Any], list[bytes]]] = []
+        for item in raw_results:
+            if not isinstance(item, dict):
+                raise ValueError("expected dict item in batch results")
+            meta = dict(item)
+            imgs = [base64.b64decode(b64) for b64 in meta.pop("images_b64", ()) or ()]
+            decoded.append((meta, imgs))
+        return decoded
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise SimPoolClientError(
+            f"Malformed simulator batch response: {exc}", kind=kind, retryable=False
+        ) from exc
+
+
 class SimPoolClient:
     """Thin async client shared by RPent standalone rollout and RLinf."""
 
@@ -112,6 +143,7 @@ class SimPoolClient:
         max_episode_steps: int = 10000,
         image_size: int | None = None,
         max_actions_per_call: int | None = 4,
+        max_parallel_read_calls: int | None = None,
         native_image_size: bool = False,
         reasoning: bool = True,
         include_jaw_mm: bool = True,
@@ -128,9 +160,19 @@ class SimPoolClient:
         url = f"{endpoint.rstrip('/')}/sessions/open"
         last_exc: Exception | None = None
         post_kwargs: dict[str, Any] = {}
-        if open_timeout_s is not None:
+        effective_open_timeout = open_timeout_s
+        if env_name == "robouniverse":
+            effective_open_timeout = (
+                360.0
+                if effective_open_timeout is None
+                else max(360.0, float(effective_open_timeout))
+            )
+        if effective_open_timeout is not None:
             post_kwargs["timeout"] = httpx.Timeout(
-                connect=30.0, read=float(open_timeout_s), write=120.0, pool=60.0
+                connect=30.0,
+                read=float(effective_open_timeout),
+                write=120.0,
+                pool=60.0,
             )
 
         for infra_attempt in range(max_infra_retries + 1):
@@ -155,6 +197,8 @@ class SimPoolClient:
                 }
                 if cohort_id is not None:
                     payload["cohort_id"] = cohort_id
+                if max_parallel_read_calls is not None:
+                    payload["max_parallel_read_calls"] = int(max_parallel_read_calls)
                 if native_image_size:
                     payload["native_image_size"] = True
                 try:
@@ -180,14 +224,13 @@ class SimPoolClient:
             if last_exc is not None
             else "unknown error"
         )
+        typed_infra = isinstance(last_exc, SimPoolClientError) and (
+            env_name == "robopaint" or last_exc.detail is not None
+        )
         raise SimPoolClientError(
             f"SimPoolServer open failed for {label}: {err_detail}",
-            kind=last_exc.kind
-            if env_name == "robopaint" and isinstance(last_exc, SimPoolClientError)
-            else "env_setup",
-            detail=last_exc.detail
-            if env_name == "robopaint" and isinstance(last_exc, SimPoolClientError)
-            else None,
+            kind=last_exc.kind if typed_infra else "env_setup",
+            detail=last_exc.detail if typed_infra else None,
         ) from last_exc
 
     async def execute(
@@ -214,6 +257,37 @@ class SimPoolClient:
         except (httpx.HTTPError, OSError) as exc:
             raise SimPoolClientError(
                 f"SimPoolServer execute failed ({name}): {type(exc).__name__}: {exc}",
+                kind="tool_infrastructure",
+            ) from exc
+
+    async def execute_batch(
+        self,
+        endpoint: str,
+        session_id: str,
+        calls: Sequence[tuple[str, dict[str, Any]]],
+    ) -> list[tuple[dict[str, Any], list[bytes]]]:
+        """Execute 1..K tool calls in a single RPC (delegates single calls to ``execute``)."""
+        if not calls:
+            return []
+        if len(calls) == 1:
+            name, arguments = calls[0]
+            single = await self.execute(endpoint, session_id, name, arguments)
+            return [single]
+        url = f"{endpoint.rstrip('/')}/sessions/{session_id}/execute_batch"
+        payload = {
+            "calls": [{"name": name, "arguments": arguments} for name, arguments in calls]
+        }
+        try:
+            resp = await self._client.post(
+                url,
+                json=payload,
+                headers={"Accept": BINARY_EXECUTE_MEDIA_TYPE},
+            )
+            return _decode_batch_response(resp, kind="tool_infrastructure")
+        except (httpx.HTTPError, OSError) as exc:
+            names = ",".join(name for name, _ in calls)
+            raise SimPoolClientError(
+                f"SimPoolServer execute_batch failed ({names}): {type(exc).__name__}: {exc}",
                 kind="tool_infrastructure",
             ) from exc
 

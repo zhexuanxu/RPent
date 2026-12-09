@@ -480,17 +480,12 @@ class RoboLabEpisodeEnvFacade(MainThreadServeMixin, RpcFacade):
 
     def get_status(self) -> dict[str, Any]:
         if self._diverged:
-            last_score = (
-                float(self._last_finite_motion["status"].get("score", 0.0))
-                if self._last_finite_motion is not None
-                else 0.0
-            )
             return {
                 "step": self.step_count,
                 "success": False,
                 "terminated": False,
                 "truncated": True,
-                "score": last_score,
+                "score": 0.0,
                 "env_end_reason": "physics_diverged",
             }
         verdict = self.env.get_env_results()[self.slot_id]["success"]

@@ -84,6 +84,9 @@ class RoboDojoRLPrimitives(RecordedPerception):
         if "step" in status:
             self.env_steps = int(status["step"])
         self._success |= bool(status.get("success", False))
+        if status.get("env_end_reason") in {"physics_diverged", "unstable"}:
+            self._progress_score = 0.0
+            return
         raw_score = status.get("score")
         if raw_score is not None:
             try:
@@ -142,15 +145,40 @@ class RoboDojoRLPrimitives(RecordedPerception):
         self._get_status(refresh=self._cached_status is None)
         return self._success
 
+    def _abnormally_terminated(self) -> bool:
+        if self._success:
+            return False
+        if self.infrastructure_error is not None:
+            return True
+        status = self._cached_status or {}
+        if status.get("env_end_reason") in {"physics_diverged", "unstable"}:
+            return True
+        if bool(status.get("terminated")) and not bool(status.get("truncated")):
+            return True
+        if (
+            bool(getattr(self.env, "episode_ended", False))
+            and not bool(status.get("truncated"))
+            and "step_limit" in status
+            and self.env_steps < int(status["step_limit"])
+            and self.env_steps < self._max_episode_steps
+        ):
+            return True
+        return False
+
     def progress(self) -> float | None:
         if self.infrastructure_error is None and self._cached_status is None:
             self._get_status(refresh=True)
-        return 1.0 if self._success else self._progress_score
+        if self._success:
+            return 1.0
+        if self._abnormally_terminated():
+            return 0.0
+        return self._progress_score
 
     @property
     def ended(self) -> bool:
         return (
             self.native_success()
+            or self._abnormally_terminated()
             or bool(getattr(self.env, "episode_ended", False))
             or self.env_steps >= self._max_episode_steps
         )
@@ -158,9 +186,14 @@ class RoboDojoRLPrimitives(RecordedPerception):
     def terminal_flags(self, state: dict[str, Any]) -> dict[str, bool]:
         """Propagate native RoboDojo step-limit truncation alongside RPent's budget."""
         del state
-        terminated = self.native_success()
+        status = self._cached_status or {}
+        is_diverged = status.get("env_end_reason") in {"physics_diverged", "unstable"}
+        abnormal = self._abnormally_terminated()
+        terminated = self.native_success() or (abnormal and not is_diverged)
         truncated = not terminated and (
-            bool(getattr(self.env, "episode_ended", False))
+            is_diverged
+            or bool(getattr(self.env, "episode_ended", False))
+            or bool(status.get("truncated"))
             or self.env_steps >= self._max_episode_steps
         )
         return {"terminated": terminated, "truncated": truncated}

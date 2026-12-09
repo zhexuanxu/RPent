@@ -106,3 +106,75 @@ def argument_hint(
         "segment": "Supply exactly one non-empty prompt or point [row,col]; follow the tool's camera/step requirements.",
         "back_project": "Supply exactly one pixel, box or mask_id; pixel/box must match the displayed camera and frame.",
     }.get(name, "Follow the declared required fields and value ranges.")
+
+
+_TOOL_SYNTAX_MARKERS: tuple[str, ...] = (
+    "<tool_call>",
+    "</tool_call>",
+    "<function=",
+    "</function>",
+    "<parameter=",
+    "</parameter>",
+)
+
+
+def classify_empty_tool_calls(
+    raw_text: str,
+    *,
+    thinking_enabled: bool = True,
+    parse_diag: str | None = None,
+) -> tuple[str, str, str]:
+    """Classify a non-truncated turn with ``len(calls) == 0`` into protocol error subtypes.
+
+    Returns ``(error_kind, subtype_detail, feedback_message)`` where ``error_kind`` is
+    either ``"tool_syntax_malformed"`` or ``"plain_text_early_exit"``.
+    """
+    text = raw_text or ""
+    if parse_diag == "missing_think_end" or (
+        thinking_enabled and "</think>" not in text
+    ):
+        return (
+            "tool_syntax_malformed",
+            "missing_think_end",
+            "Malformed response (missing_think_end): close your reasoning with </think> and emit valid <tool_call><function=...>...</function></tool_call> blocks.",
+        )
+
+    body = text.split("</think>", 1)[1] if "</think>" in text else text
+    if parse_diag:
+        return (
+            "tool_syntax_malformed",
+            parse_diag,
+            f"Malformed tool call syntax ({parse_diag}). Emit valid <tool_call><function=...>...</function></tool_call> blocks.",
+        )
+
+    if any(marker in body for marker in _TOOL_SYNTAX_MARKERS):
+        if "<tool_call>" in body or "</tool_call>" in body:
+            if (
+                "<function=" in body
+                and "</function>" not in body
+                and "</tool_call>" in body
+            ):
+                subtype = "malformed_function_tag"
+            elif (
+                "<parameter=" in body
+                and "</parameter>" not in body
+                and "</function>" in body
+            ):
+                subtype = "malformed_parameter_tag"
+            else:
+                subtype = "unclosed_tool_call"
+        elif "<function=" in body or "</function>" in body:
+            subtype = "malformed_function_tag"
+        else:
+            subtype = "malformed_parameter_tag"
+        return (
+            "tool_syntax_malformed",
+            subtype,
+            f"Malformed tool call syntax ({subtype}). Emit valid <tool_call><function=...>...</function></tool_call> blocks.",
+        )
+
+    return (
+        "plain_text_early_exit",
+        "plain_text_early_exit",
+        "The episode has not ended natively. Do not reply with plain text; call an appropriate tool to continue or verify.",
+    )

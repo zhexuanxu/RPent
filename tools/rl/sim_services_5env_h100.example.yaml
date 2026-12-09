@@ -69,7 +69,8 @@ simulators:
     max_concurrent_spawns: 16
     sleepable: false
     env:
-      PYTHONPATH: /path/to/rpent_ppo/repos/RPent:/path/to/rpent_ppo/repos/RLinf
+      PYTHONPATH: /path/to/rpent_ppo/repos/RPent
+      LIBERO_TYPE: pro
       LIBERO_CONFIG_PATH: /path/to/rpent_ppo/assets/libero-config
       ROBOT_PLATFORM: LIBERO
       MUJOCO_GL: egl
@@ -93,23 +94,25 @@ simulators:
       MUJOCO_GL: egl
       PYOPENGL_PLATFORM: egl
 
-  robodojo:
-    python: /path/to/rpent_ppo/envs/robodojo/bin/python
+  robouniverse:
+    python: /path/to/rpent_ppo/envs/robouniverse/bin/python
     host: 0.0.0.0
-    port: 28563
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    workers: 16
-    assets_path: /path/to/rpent_ppo/assets/robodojo
+    port: 28568
+    gpus: [4, 5, 6, 7]
+    workers: 32
+    render_quality: fast
+    max_workers_per_case: 2
+    assets_path: /path/to/rpent_ppo/assets/robouniverse
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
-    max_episodes_per_worker: 30
-    max_concurrent_spawns: 16
+    max_episodes_per_worker: 40
+    max_concurrent_spawns: 8
     sleepable: false
     env:
       OMNI_KIT_ACCEPT_EULA: Y
       ACCEPT_EULA: Y
       PRIVACY_CONSENT: Y
-      ROBODOJO_ASSETS_ROOT: /path/to/rpent_ppo/assets/robodojo
+      ROBOUNIVERSE_ASSETS_ROOT: /path/to/rpent_ppo/assets/robouniverse
       VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
       RPENT_ISAAC_KIT_ARGS: >-
         --/rtx/verifyDriverVersion/enabled=false
@@ -122,8 +125,8 @@ simulators:
     python: /path/to/rpent_ppo/envs/robolab/bin/python
     host: 0.0.0.0
     port: 28564
-    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
-    workers: 16
+    gpus: [0, 1, 2, 3]
+    workers: 32
     sam3_endpoint: http://127.0.0.1:28520
     sam3_timeout_s: 600
     max_episodes_per_worker: 30

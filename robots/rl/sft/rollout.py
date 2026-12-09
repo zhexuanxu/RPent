@@ -53,6 +53,7 @@ from robots.rl.protocol.conversation import (
     estimate_logical_tokens,
 )
 from robots.rl.protocol.sim_client import SimPoolClient, SimPoolClientError
+from robots.rl.protocol.validation import classify_empty_tool_calls
 from robots.rl.sft.llm_client import (
     CompactionTokenCounter,
     ContextLengthExceededError,
@@ -179,6 +180,8 @@ async def run_episode(
     token_counter: CompactionTokenCounter | None = None,
     image_size: int | None = None,
     max_actions_per_call: int = 4,
+    max_parallel_read_calls: int = 8,
+    max_output_retries: int = 1,
     include_jaw_mm: bool = True,
     record_artifacts: bool = False,
     output_dir: Path | None = None,
@@ -242,6 +245,7 @@ async def run_episode(
                 max_episode_steps=max_episode_steps,
                 image_size=image_size,
                 max_actions_per_call=max_actions_per_call,
+                max_parallel_read_calls=max_parallel_read_calls,
                 reasoning=thinking,
                 include_jaw_mm=include_jaw_mm,
                 record_artifacts=record_artifacts,
@@ -262,6 +266,8 @@ async def run_episode(
             tools=opened["tools"],
             environment=opened["environment"],
             compaction=compaction,
+            max_output_retries=max_output_retries,
+            max_parallel_read_calls=max_parallel_read_calls,
             initial_images=initial_images,
             initial_image_cameras=opened.get("image_cameras") or (),
         )
@@ -344,7 +350,7 @@ async def run_episode(
                         "model": model_name,
                         "messages": conv.wire_messages(inline_base64=True),
                         "tools": conv.tools,
-                        "parallel_tool_calls": False,
+                        "parallel_tool_calls": bool(max_parallel_read_calls > 1),
                         "max_tokens": max_tokens,
                         "temperature": temperature,
                         "top_p": top_p,
@@ -466,6 +472,7 @@ async def run_episode(
                                 "and choose one feasible next tool action. If recovery is infeasible, "
                                 "you may end the episode."
                             )
+                    conv.output_retries += 1
                     conv.append_retry_feedback(feedback)
                     last_turn_tokens = None
                     continue
@@ -484,69 +491,134 @@ async def run_episode(
                     error_msg = f"Abnormal finish_reason={finish!r}"
                     break
                 if not parsed_calls:
-                    reason = "planner_completed"
-                    break
-
-                err_kind, err_msg, args, should_retry = conv.validate_or_retry(
-                    parsed_calls
-                )
-                if err_kind is not None:
+                    raw_msg_content = str(msg.get("content") or "")
+                    missing_think = bool(
+                        thinking
+                        and not clean_reasoning
+                        and "<think>" in raw_msg_content
+                        and "</think>" not in raw_msg_content
+                    )
+                    err_kind, _, err_msg = classify_empty_tool_calls(
+                        clean_content or "",
+                        thinking_enabled=False,
+                        parse_diag="missing_think_end" if missing_think else None,
+                    )
+                    if finalize_on_exit and err_kind == "plain_text_early_exit":
+                        reason = "planner_completed"
+                        break
+                    _, _, _, should_retry = conv.record_protocol_error_or_retry(
+                        err_kind, err_msg
+                    )
                     if should_retry:
+                        last_turn_tokens = None
                         continue
                     error_kind, error_msg, reason = err_kind, err_msg, err_kind
+                    break
+
+                malformed_openai_call: str | None = None
+                for call in parsed_calls:
+                    if not str(call.get("name") or "").strip():
+                        malformed_openai_call = "empty_tool_name"
+                        break
+                    raw_a = call.get("arguments")
+                    if isinstance(raw_a, str):
+                        try:
+                            json.loads(raw_a)
+                        except json.JSONDecodeError:
+                            malformed_openai_call = "invalid_arguments_json"
+                            break
+                if malformed_openai_call is not None:
+                    _, _, fb_msg = classify_empty_tool_calls(
+                        "",
+                        thinking_enabled=False,
+                        parse_diag=malformed_openai_call,
+                    )
+                    err_kind, err_msg, _, should_retry = (
+                        conv.record_protocol_error_or_retry(
+                            "tool_syntax_malformed", fb_msg
+                        )
+                    )
+                    if should_retry:
+                        last_turn_tokens = None
+                        continue
+                    error_kind, error_msg, reason = err_kind, err_msg, err_kind
+                    break
+
+                err_kind, err_msg, args_list, should_retry = (
+                    conv.validate_or_retry_batch(parsed_calls)
+                )
+                if err_kind is not None or args_list is None:
+                    if should_retry:
+                        last_turn_tokens = None
+                        continue
+                    error_kind, error_msg, reason = err_kind, err_msg, err_kind or "tool_arguments"
                     break
 
                 # Never retry non-idempotent /execute mid-episode (matches RLinf):
                 # any failure aborts cleanly as InfraEpisodeError so --resume retries.
                 try:
-                    executed, images = await sim_client.execute(
-                        sim_url, sid, parsed_calls[0]["name"], args
+                    batch_results = await sim_client.execute_batch(
+                        sim_url,
+                        sid,
+                        [
+                            (c["name"], a)
+                            for c, a in zip(parsed_calls, args_list, strict=True)
+                        ],
                     )
                 except SimPoolClientError as exc:
+                    names = ",".join(c["name"] for c in parsed_calls)
                     raise InfraEpisodeError(
-                        f"Tool {parsed_calls[0]['name']} transport error on {sim_url}: {exc}",
+                        f"Tool {names} transport error on {sim_url}: {exc}",
                         kind="tool_transport",
                     ) from exc
 
-                if executed.get("infrastructure_error"):
-                    raise InfraEpisodeError(
-                        str(executed["infrastructure_error"]),
-                        kind="tool_transport",
-                    )
-
-                conv.append_tool_result(
-                    tool_name=parsed_calls[0]["name"],
-                    tool_call_id=parsed_calls[0]["id"],
-                    text=executed["text"],
-                    images=images,
-                )
-                success = bool(executed["success"])
-                truncated = bool(executed["truncated"])
-                done = bool(executed["done"])
-                if "progress_score" in executed:
-                    progress_score = executed.get("progress_score")
-                terminal_fields = _terminal_envelope(executed)
-                if finalize_on_exit and done:
-                    if parsed_calls[0]["name"] == "finish":
-                        reason = "model_finish"
-                    elif success and not truncated:
-                        try:
-                            body = json.loads(executed.get("text") or "{}")
-                        except ValueError:
-                            body = {}
-                        rep_steps = body.get("env_steps")
-                        if rep_steps is None and isinstance(
-                            body.get("final_state"), dict
-                        ):
-                            rep_steps = body["final_state"].get("env_steps")
-                        reason = (
-                            "success"
-                            if isinstance(rep_steps, int)
-                            and rep_steps < max_episode_steps
-                            else "environment_step_limit"
+                stop_after_batch = False
+                for call, (executed, images) in zip(
+                    parsed_calls, batch_results, strict=True
+                ):
+                    if executed.get("infrastructure_error"):
+                        raise InfraEpisodeError(
+                            str(executed["infrastructure_error"]),
+                            kind="tool_transport",
                         )
-                    else:
-                        reason = "environment_step_limit"
+                    conv.append_tool_result(
+                        tool_name=call["name"],
+                        tool_call_id=call["id"],
+                        text=executed["text"],
+                        images=images,
+                    )
+                    success = bool(executed["success"])
+                    truncated = bool(executed["truncated"])
+                    done = bool(executed["done"])
+                    if "progress_score" in executed:
+                        progress_score = executed.get("progress_score")
+                    terminal_fields = _terminal_envelope(executed)
+                    if finalize_on_exit and done:
+                        if call["name"] == "finish":
+                            reason = "model_finish"
+                        elif success and not truncated:
+                            try:
+                                body = json.loads(executed.get("text") or "{}")
+                            except ValueError:
+                                body = {}
+                            rep_steps = body.get("env_steps")
+                            if rep_steps is None and isinstance(
+                                body.get("final_state"), dict
+                            ):
+                                rep_steps = body["final_state"].get("env_steps")
+                            reason = (
+                                "success"
+                                if isinstance(rep_steps, int)
+                                and rep_steps < max_episode_steps
+                                else "environment_step_limit"
+                            )
+                        else:
+                            reason = "environment_step_limit"
+                        stop_after_batch = True
+                        break
+                    if done:
+                        break
+                if stop_after_batch:
                     break
             else:
                 if not done and turns >= max_turns:
@@ -635,6 +707,8 @@ async def run_episode(
                 ),
                 "image_size": image_size,
                 "max_actions_per_call": max_actions_per_call,
+                "max_parallel_read_calls": max_parallel_read_calls,
+                "max_output_retries": max_output_retries,
                 "include_jaw_mm": include_jaw_mm,
                 "compaction": (
                     {
@@ -781,6 +855,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override per-environment default VLM display size (default: env-specific)",
     )
     parser.add_argument("--max-actions-per-call", type=int, default=4)
+    parser.add_argument(
+        "--max-parallel-read-calls",
+        type=int,
+        default=8,
+        help="Maximum concurrent Tier-2 readonly (segment/back_project) calls per turn (1 disables parallelism)",
+    )
+    parser.add_argument(
+        "--max-output-retries",
+        type=int,
+        default=1,
+        help="Monotonic episode-wide protocol validation retry budget (default: 1)",
+    )
     parser.add_argument(
         "--include-jaw-mm",
         action=argparse.BooleanOptionalAction,
@@ -967,6 +1053,8 @@ def main() -> None:
                             token_counter=token_counter,
                             image_size=args.image_size,
                             max_actions_per_call=args.max_actions_per_call,
+                            max_parallel_read_calls=args.max_parallel_read_calls,
+                            max_output_retries=args.max_output_retries,
                             include_jaw_mm=args.include_jaw_mm,
                             record_artifacts=args.record_artifacts,
                             output_dir=ep_dir,

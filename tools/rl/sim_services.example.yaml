@@ -50,7 +50,8 @@ simulators:
     libero_type: pro
     max_episodes_per_worker: 30
     env:
-      PYTHONPATH: /path/to/RPent:/path/to/RLinf
+      PYTHONPATH: /path/to/RPent
+      LIBERO_TYPE: pro
       LIBERO_CONFIG_PATH: /path/to/assets/libero-config
       ROBOT_PLATFORM: LIBERO
       MUJOCO_GL: egl

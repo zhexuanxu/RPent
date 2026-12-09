@@ -69,7 +69,8 @@ simulators:
     max_concurrent_spawns: 16
     sleepable: false
     env:
-      PYTHONPATH: /path/to/rpent_ppo/repos/RPent:/path/to/rpent_ppo/repos/RLinf
+      PYTHONPATH: /path/to/rpent_ppo/repos/RPent
+      LIBERO_TYPE: pro
       LIBERO_CONFIG_PATH: /path/to/rpent_ppo/assets/libero-config
       ROBOT_PLATFORM: LIBERO
       MUJOCO_GL: egl

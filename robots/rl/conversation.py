@@ -21,6 +21,7 @@ from robots.rl.protocol.conversation import (  # noqa: F401
     MERGE_SIZE,
     MIN_IMAGE_PIXELS,
     PATCH_SIZE,
+    READONLY_MEASUREMENT_TOOLS,
     TOOL_RESPONSE_CLOSE,
     TOOL_RESPONSE_OPEN,
     CompactionConfig,
@@ -41,4 +42,5 @@ from robots.rl.protocol.conversation import (  # noqa: F401
     smart_resize_dimensions,
     tool_return_message,
     validate_tool_calls,
+    validate_tool_calls_batch,
 )

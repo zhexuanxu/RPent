@@ -48,6 +48,7 @@ IMAGE_SIZE = 1024
 FAST_IMAGE_SIZE = 512
 _LIBERO_SETTLE_STEPS = 15
 _TEXTURE_PATH_RE = re.compile(r'file="([^"]+\.(?:png|jpg|jpeg))"', re.IGNORECASE)
+_BDDL_LANGUAGE_RE = re.compile(r"\(:language\s+([^\n\r)]+)\)")
 
 
 def _resolve_render_quality(render_quality: str | None) -> str:
@@ -75,23 +76,117 @@ def _grab_language_from_filename(filename: str) -> str:
 
 
 @lru_cache(maxsize=8)
-def _load_standard_task_map() -> dict[str, list[str]]:
-    """Load ``libero_task_map`` without triggering ``libero.libero.benchmark``'s torch import."""
-    import libero.libero as libero_pkg
+def _load_variant_task_map(variant: str) -> tuple[dict[str, list[str]], Any]:
+    """Load ``libero_task_map`` and ``get_libero_path`` without triggering benchmark's torch import."""
+    if variant == "pro":
+        import liberopro.liberopro as pkg
+        from liberopro.liberopro import get_libero_path
+    elif variant == "plus":
+        import liberoplus.liberoplus as pkg
+        from liberoplus.liberoplus import get_libero_path
+    else:
+        import libero.libero as pkg
+        from libero.libero import get_libero_path
 
-    pkg_dir = Path(libero_pkg.__file__).resolve().parent
+    pkg_dir = Path(pkg.__file__).resolve().parent
     map_path = pkg_dir / "benchmark" / "libero_suite_task_map.py"
-    spec = importlib.util.spec_from_file_location("_rpent_libero_task_map", map_path)
+    spec = importlib.util.spec_from_file_location(
+        f"_rpent_libero_task_map_{variant}", map_path
+    )
     if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load LIBERO task map from {map_path}")
+        raise ImportError(f"Cannot load LIBERO ({variant}) task map from {map_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return dict(module.libero_task_map)
+    return dict(module.libero_task_map), get_libero_path
+
+
+@lru_cache(maxsize=8)
+def _load_standard_task_map() -> dict[str, list[str]]:
+    """Backwards-compatible helper returning standard LIBERO task map."""
+    task_map, _ = _load_variant_task_map("standard")
+    return task_map
+
+
+_TORCH_STORAGE_DTYPES: dict[str, Any] = {
+    "DoubleStorage": np.float64,
+    "FloatStorage": np.float32,
+    "HalfStorage": np.float16,
+    "LongStorage": np.int64,
+    "IntStorage": np.int32,
+    "ShortStorage": np.int16,
+    "CharStorage": np.int8,
+    "ByteStorage": np.uint8,
+    "BoolStorage": np.bool_,
+}
+
+
+def _rebuild_numpy_from_storage(
+    storage: np.ndarray,
+    storage_offset: int,
+    size: tuple[int, ...],
+    stride: tuple[int, ...],
+    *_ignored: Any,
+) -> np.ndarray:
+    shape = tuple(int(s) for s in size)
+    if not shape:
+        return np.asarray(storage[int(storage_offset)])
+    if 0 in shape:
+        return np.empty(shape, dtype=storage.dtype)
+    itemsize = int(storage.dtype.itemsize)
+    byte_strides = tuple(int(st) * itemsize for st in stride)
+    view = np.lib.stride_tricks.as_strided(
+        storage[int(storage_offset) :], shape=shape, strides=byte_strides
+    )
+    return np.array(view, copy=True)
+
+
+class _NumpyStorageUnpickler(pickle.Unpickler):
+    """Zero-``torch`` unpickler for PyTorch zip ``.pruned_init`` / ``.init`` archives."""
+
+    def __init__(self, fp: Any, zf: zipfile.ZipFile, prefix: str) -> None:
+        super().__init__(fp)
+        self._zf = zf
+        self._prefix = prefix
+        self._storages: dict[str, np.ndarray] = {}
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module.startswith("torch") and name in _TORCH_STORAGE_DTYPES:
+            return _TORCH_STORAGE_DTYPES[name]
+        if (module, name) in {
+            ("torch._utils", "_rebuild_tensor_v2"),
+            ("torch._utils", "_rebuild_tensor"),
+        }:
+            return _rebuild_numpy_from_storage
+        if (module, name) == ("collections", "OrderedDict"):
+            import collections
+
+            return collections.OrderedDict
+        return super().find_class(module, name)
+
+    def persistent_load(self, saved_id: Any) -> Any:
+        if (
+            isinstance(saved_id, tuple)
+            and len(saved_id) >= 5
+            and saved_id[0] == "storage"
+        ):
+            _, dtype, key, _loc, numel = saved_id[:5]
+            key_s = str(key)
+            if key_s not in self._storages:
+                member = f"{self._prefix}data/{key_s}"
+                raw = self._zf.read(member)
+                np_dtype = np.dtype(dtype)
+                self._storages[key_s] = np.frombuffer(
+                    raw, dtype=np_dtype, count=int(numel)
+                ).copy()
+            return self._storages[key_s]
+        raise pickle.UnpicklingError(f"Unsupported persistent_id: {saved_id!r}")
 
 
 @lru_cache(maxsize=256)
 def _load_init_states_file(init_states_path: str) -> np.ndarray:
-    """Load a LIBERO ``.pruned_init`` archive using stdlib zipfile+pickle (zero torch)."""
+    """Load a LIBERO ``.pruned_init`` / ``.init`` archive using stdlib zipfile+pickle (zero torch)."""
+    import io
+
     path = Path(init_states_path)
     if not path.is_file():
         raise FileNotFoundError(f"LIBERO init states file not found: {init_states_path}")
@@ -103,7 +198,11 @@ def _load_init_states_file(init_states_path: str) -> np.ndarray:
                     None,
                 )
                 if pkl_name is not None:
-                    data = pickle.loads(zf.read(pkl_name))
+                    prefix = pkl_name[: -len("data.pkl")]
+                    raw_pkl = zf.read(pkl_name)
+                    data = _NumpyStorageUnpickler(
+                        io.BytesIO(raw_pkl), zf, prefix
+                    ).load()
                     return np.asarray(data, dtype=np.float64)
         else:
             with path.open("rb") as fp:
@@ -117,43 +216,63 @@ def _load_init_states_file(init_states_path: str) -> np.ndarray:
     return np.asarray(data, dtype=np.float64)
 
 
+def _extract_bddl_language(bddl_path: str, default_language: str) -> str:
+    """Read ``(:language ...)`` directly from a BDDL file (crucial for LIBERO-PRO ``_task``/``_lan``)."""
+    try:
+        text = Path(bddl_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return default_language
+    match = _BDDL_LANGUAGE_RE.search(text)
+    if match is None:
+        return default_language
+    extracted = " ".join(match.group(1).strip().split())
+    return extracted if extracted else default_language
+
+
 def _resolve_task_descriptor(
     suite: str, task_id: int, variant: str
 ) -> tuple[str, np.ndarray, str]:
-    """Return ``(bddl_file_path, init_states_array, language)`` for ``(suite, task_id)``."""
-    if variant == "standard":
-        from libero.libero import get_libero_path
-
-        task_map = _load_standard_task_map()
-        if suite in task_map:
-            names = task_map[suite]
-            if not 0 <= task_id < len(names):
-                raise ValueError(
-                    f"task_id must be in [0, {len(names)}) for suite {suite!r}; got {task_id}"
-                )
-            task_name = names[task_id]
-            bddl_path = os.path.join(
-                get_libero_path("bddl_files"), suite, f"{task_name}.bddl"
+    """Return ``(bddl_file_path, init_states_array, language)`` with zero ``torch`` / zero ``rlinf``."""
+    resolved_variant = (variant or "standard").strip().lower()
+    if resolved_variant in ("standard", "pro", "plus"):
+        task_map, get_libero_path = _load_variant_task_map(resolved_variant)
+        if suite not in task_map and resolved_variant == "standard":
+            # Auto-fallback to pro if a pro suite name was requested with standard variant
+            try:
+                pro_map, pro_get_path = _load_variant_task_map("pro")
+            except ImportError:
+                pro_map = {}
+            if suite in pro_map:
+                task_map, get_libero_path = pro_map, pro_get_path
+                resolved_variant = "pro"
+        if suite not in task_map:
+            raise ValueError(
+                f"Unknown LIBERO ({resolved_variant}) suite {suite!r}; available: {sorted(task_map)}"
             )
-            init_path = os.path.join(
-                get_libero_path("init_states"), suite, f"{task_name}.pruned_init"
+        names = task_map[suite]
+        if not 0 <= task_id < len(names):
+            raise ValueError(
+                f"task_id must be in [0, {len(names)}) for suite {suite!r}; got {task_id}"
             )
-            init_states = _load_init_states_file(init_path)
-            language = _grab_language_from_filename(f"{task_name}.bddl")
-            return bddl_path, init_states, language
-
-    # LIBERO-Pro / LIBERO-Plus / custom suite fallback.
-    from rlinf.envs.sim.libero.utils import get_benchmark_overridden
-
-    bench = get_benchmark_overridden(suite)()
-    if not 0 <= task_id < bench.n_tasks:
-        raise ValueError(
-            f"task_id must be in [0, {bench.n_tasks}) for suite {suite!r}; got {task_id}"
+        task_name = names[task_id]
+        bddl_path = os.path.join(
+            get_libero_path("bddl_files"), suite, f"{task_name}.bddl"
         )
-    bddl_path = bench.get_task_bddl_file_path(task_id)
-    init_states = np.asarray(bench.get_task_init_states(task_id), dtype=np.float64)
-    language = str(bench.get_task(task_id).language)
-    return bddl_path, init_states, language
+        init_root = get_libero_path("init_states")
+        init_path = os.path.join(init_root, suite, f"{task_name}.pruned_init")
+        if not os.path.isfile(init_path):
+            alt_init = os.path.join(init_root, suite, f"{task_name}.init")
+            if os.path.isfile(alt_init):
+                init_path = alt_init
+        init_states = _load_init_states_file(init_path)
+        language = _grab_language_from_filename(f"{task_name}.bddl")
+        if resolved_variant in ("pro", "plus"):
+            language = _extract_bddl_language(bddl_path, language)
+        return bddl_path, init_states, language
+
+    raise ValueError(
+        f"Unsupported LIBERO variant {variant!r}; expected 'standard', 'pro', or 'plus'"
+    )
 
 
 def _downscale_texture_file(src_path: str, max_dim: int = 512) -> str:
@@ -276,7 +395,6 @@ class LocalLiberoEnv:
         self._suite = str(suite)
         self._task = int(task)
         self._variant = resolve_libero_type(self._suite, libero_type)
-        os.environ["LIBERO_TYPE"] = self._variant
         self._render_quality = _resolve_render_quality(render_quality)
         self.image_size = (
             FAST_IMAGE_SIZE if self._render_quality == "fast" else IMAGE_SIZE

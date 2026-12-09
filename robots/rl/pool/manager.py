@@ -44,6 +44,7 @@ from robots.rl.pool.isaac_pear import (
     query_gpu_uuids,
     resolve_isaac_cache_root,
     venv_has_isaaclab,
+    venv_has_isaacsim,
 )
 from robots.rl.pool.vram import (
     SimPoolCapacityError,
@@ -91,6 +92,7 @@ class _WorkerHandle:
     scratch_dir: Path | None = None
     isaac_cache_dir: Path | None = None
     retained_case: str | None = None
+    active_case: str | None = None
     slot: int | None = None
     _cleanup_task: asyncio.Task[None] | None = None
     slots_capacity: int = 1
@@ -199,6 +201,7 @@ class SimPoolManager:
         sleepable: bool = False,
         max_concurrent_spawns: int = 16,
         max_concurrent_opens: int | None = None,
+        max_workers_per_case: int | None = None,
         log_dir: Path | None = None,
         min_free_vram_gb: float | None = None,
         open_est_vram_gb: float | None = None,
@@ -252,6 +255,13 @@ class SimPoolManager:
                 int(env_max_opens) if env_max_opens not in (None, "") else None
             )
         self.max_concurrent_opens = max_concurrent_opens
+        if max_workers_per_case is None:
+            env_max_case = os.environ.get("RPENT_MAX_WORKERS_PER_CASE")
+            if env_max_case not in (None, ""):
+                max_workers_per_case = int(env_max_case)
+            else:
+                max_workers_per_case = 2 if self.environment == "robouniverse" else 0
+        self.max_workers_per_case = max(0, int(max_workers_per_case))
         self.log_dir = log_dir
         resolved_quality = (
             (render_quality or os.environ.get("RPENT_RENDER_QUALITY") or "fast")
@@ -330,6 +340,9 @@ class SimPoolManager:
         self._idle: asyncio.Queue[_WorkerHandle] = asyncio.Queue()
         self._cohort_workers: set[_WorkerHandle] = set()
         self._slot_notify = asyncio.Event()
+        self._active_case_workers: dict[str, set[_WorkerHandle]] = {}
+        self._case_waiters: dict[str, int] = {}
+        self._case_notify: dict[str, asyncio.Event] = {}
         self._sessions: dict[str, _WorkerHandle] = {}
         self._session_cohorts: dict[str, str | None] = {}
         self._session_record_artifacts: dict[str, bool] = {}
@@ -363,26 +376,32 @@ class SimPoolManager:
             else None
         )
 
+    def _effective_isaac_python(self) -> str:
+        if self.environment == "robouniverse":
+            return os.environ.get("ROBOUNIVERSE_SIM_PYTHON") or self.sim_python
+        return self.sim_python
+
     def _uses_isaac_mps(self) -> bool:
         return (
-            self.environment in {"robolab", "robodojo"}
+            self.environment in {"robolab", "robodojo", "robouniverse"}
             and bool(self.gpus)
             and os.environ.get("RPENT_DISABLE_ISAAC_MPS", "").strip().lower()
             not in {"1", "true", "yes"}
         )
 
     def _uses_isaac_cache_template(self) -> bool:
+        isaac_py = self._effective_isaac_python()
         return (
-            self.environment in {"robolab", "robodojo"}
+            self.environment in {"robolab", "robodojo", "robouniverse"}
             and bool(self.gpus)
             and shutil.which("nvidia-smi") is not None
-            and venv_has_isaaclab(self.sim_python)
+            and (venv_has_isaaclab(isaac_py) or venv_has_isaacsim(isaac_py))
             and os.environ.get("RPENT_DISABLE_ISAAC_CACHE_TEMPLATE", "").strip().lower()
             not in {"1", "true", "yes"}
         )
 
     async def _ensure_isaac_host_resources(self) -> None:
-        if self.environment not in {"robolab", "robodojo"}:
+        if self.environment not in {"robolab", "robodojo", "robouniverse"}:
             return
         if self._no_inotify_so is None:
             self._no_inotify_so = await asyncio.to_thread(
@@ -392,7 +411,7 @@ class SimPoolManager:
             self._isaac_template_dir = await asyncio.to_thread(
                 ensure_isaac_cache_template,
                 environment=self.environment,
-                sim_python=self.sim_python,
+                sim_python=self._effective_isaac_python(),
                 gpu=self.gpus[0],
                 assets_path=self.assets_path,
                 no_inotify_so=self._no_inotify_so,
@@ -606,7 +625,7 @@ class SimPoolManager:
         env["RPENT_RENDER_QUALITY"] = self.render_quality
         if curobo_url:
             env["RPENT_CUROBO_ENDPOINT"] = curobo_url
-        if self.environment in {"robolab", "robodojo"}:
+        if self.environment in {"robolab", "robodojo", "robouniverse"}:
             env.pop("OV_CACHE_DIR", None)
             env.pop("DISPLAY", None)
             env["OMP_NUM_THREADS"] = "4"
@@ -637,7 +656,7 @@ class SimPoolManager:
                     shard = shards[(seq // APPS_PER_MPS_DAEMON) % len(shards)]
                     self._mps_daemons[(gpu, shard)].apply_worker_env(env)
             preloads: list[str] = []
-            nvrtc = find_venv_nvrtc(self.sim_python)
+            nvrtc = find_venv_nvrtc(self._effective_isaac_python())
             if nvrtc:
                 preloads.append(nvrtc)
             if self._no_inotify_so is not None and self._no_inotify_so.is_file():
@@ -708,6 +727,57 @@ class SimPoolManager:
         self._slot_notify.set()
         return handle
 
+    def _notify_case(self, case: str | None) -> None:
+        if not case:
+            return
+        ev = self._case_notify.get(case)
+        if ev is not None:
+            ev.set()
+
+    def _active_case_count(self, case: str | None) -> int:
+        if not case:
+            return 0
+        holders = self._active_case_workers.get(case)
+        if not holders:
+            return 0
+        stale = [
+            w
+            for w in holders
+            if w.replaced or not w.alive or (w.proc is not None and w.proc.poll() is not None)
+        ]
+        for w in stale:
+            holders.discard(w)
+            if getattr(w, "active_case", None) == case:
+                w.active_case = None
+        if not holders:
+            self._active_case_workers.pop(case, None)
+            return 0
+        return len(holders)
+
+    def _claim_worker_case(self, worker: _WorkerHandle, case: str | None) -> None:
+        self._release_worker_case(worker, notify=False)
+        if not case:
+            return
+        worker.active_case = case
+        self._active_case_workers.setdefault(case, set()).add(worker)
+
+    def _release_worker_case(
+        self, worker: _WorkerHandle, *, notify: bool = True
+    ) -> str | None:
+        prev = getattr(worker, "active_case", None)
+        worker.active_case = None
+        if prev:
+            holders = self._active_case_workers.get(prev)
+            if holders is not None:
+                holders.discard(worker)
+                if not holders:
+                    self._active_case_workers.pop(prev, None)
+            if notify:
+                self._notify_case(prev)
+        if notify and getattr(worker, "retained_case", None):
+            self._notify_case(worker.retained_case)
+        return prev
+
     def _retire_worker(self, handle: _WorkerHandle) -> asyncio.Task[None]:
         if handle._cleanup_task is not None:
             return handle._cleanup_task
@@ -722,6 +792,7 @@ class SimPoolManager:
         handle.active_sessions.clear()
         handle.pending_opens = 0
         handle.pending_closes = 0
+        self._release_worker_case(handle, notify=True)
         self._slot_notify.set()
         if handle.writer is not None:
             try:
@@ -931,13 +1002,53 @@ class SimPoolManager:
                 cohort_match.pending_opens += 1
                 return cohort_match, None
 
+            # Enforce per-case active worker cap (e.g. max_workers_per_case=2 for RoboUniverse)
+            # BEFORE draining idle workers so remaining idle workers stay completely free to serve
+            # other cases concurrently without head-of-line blocking!
+            if (
+                preferred_case is not None
+                and self.max_workers_per_case > 0
+                and self._active_case_count(preferred_case) >= self.max_workers_per_case
+            ):
+                if acquire_timeout_s is not None:
+                    elapsed = time.monotonic() - acquire_start
+                    if elapsed >= acquire_timeout_s:
+                        raise SimPoolCapacityError(
+                            f"SimPoolManager({self.environment}) per-case cap busy: "
+                            f"{preferred_case!r} at max_workers_per_case={self.max_workers_per_case} "
+                            f"after {elapsed:.1f}s"
+                        )
+                    wait_s = min(0.5, max(0.05, acquire_timeout_s - elapsed))
+                else:
+                    wait_s = 0.5
+                ev = self._case_notify.setdefault(preferred_case, asyncio.Event())
+                ev.clear()
+                if self._active_case_count(preferred_case) < self.max_workers_per_case:
+                    continue
+                self._case_waiters[preferred_case] = (
+                    self._case_waiters.get(preferred_case, 0) + 1
+                )
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
+                finally:
+                    rem = self._case_waiters.get(preferred_case, 1) - 1
+                    if rem <= 0:
+                        self._case_waiters.pop(preferred_case, None)
+                    else:
+                        self._case_waiters[preferred_case] = rem
+                continue
+
             if self._idle.empty():
                 self._slot_notify.clear()
                 cohort_match = self._find_matching_cohort_worker(task_key, avoid)
                 if cohort_match is not None:
                     cohort_match.pending_opens += 1
                     return cohort_match, None
-                if self.slots_per_worker > 1:
+                if self.slots_per_worker > 1 or (
+                    preferred_case is not None and self.max_workers_per_case > 0
+                ):
                     if acquire_timeout_s is not None:
                         elapsed = time.monotonic() - acquire_start
                         if elapsed >= acquire_timeout_s:
@@ -949,10 +1060,21 @@ class SimPoolManager:
                         wait_s = min(0.5, max(0.05, acquire_timeout_s - elapsed))
                     else:
                         wait_s = 0.5
+                    if preferred_case is not None:
+                        self._case_waiters[preferred_case] = (
+                            self._case_waiters.get(preferred_case, 0) + 1
+                        )
                     try:
                         await asyncio.wait_for(self._slot_notify.wait(), timeout=wait_s)
                     except asyncio.TimeoutError:
                         pass
+                    finally:
+                        if preferred_case is not None:
+                            rem = self._case_waiters.get(preferred_case, 1) - 1
+                            if rem <= 0:
+                                self._case_waiters.pop(preferred_case, None)
+                            else:
+                                self._case_waiters[preferred_case] = rem
                     continue
                 try:
                     first = await asyncio.wait_for(self._idle.get(), timeout=0.5)
@@ -970,6 +1092,14 @@ class SimPoolManager:
                     "Client disconnected upon acquiring worker"
                 )
 
+            # Re-check per-case cap after awaiting VRAM telemetry (no yield after this point).
+            if (
+                preferred_case is not None
+                and self.max_workers_per_case > 0
+                and self._active_case_count(preferred_case) >= self.max_workers_per_case
+            ):
+                continue
+
             # Re-check matching cohort after awaiting VRAM telemetry (no yield after this point).
             cohort_match = self._find_matching_cohort_worker(task_key, avoid)
             if cohort_match is not None:
@@ -986,6 +1116,25 @@ class SimPoolManager:
                     live_candidates.append(cand)
 
             if not live_candidates:
+                continue
+
+            def _reserved_for_waiting_peer_case(w: _WorkerHandle) -> bool:
+                rc = w.retained_case
+                if not rc or rc == preferred_case:
+                    return False
+                if self._case_waiters.get(rc, 0) <= 0:
+                    return False
+                if self.max_workers_per_case <= 0:
+                    return True
+                return self._active_case_count(rc) < self.max_workers_per_case
+
+            non_peer_reserved = [
+                w for w in live_candidates if not _reserved_for_waiting_peer_case(w)
+            ]
+            if not non_peer_reserved:
+                for cand in live_candidates:
+                    self._idle.put_nowait(cand)
+                await asyncio.sleep(0.01)
                 continue
 
             has_gpu_telemetry = bool(free_mib) and any(
@@ -1008,17 +1157,19 @@ class SimPoolManager:
                 if self.min_free_vram_mb > 0.0:
                     eligible = [
                         w
-                        for w in live_candidates
+                        for w in non_peer_reserved
                         if matches_case(w)
                         or w.gpu is None
                         or w.gpu not in free_mib
                         or _eff_free(w) >= self.min_free_vram_mb
                     ]
                 else:
-                    eligible = live_candidates
+                    eligible = non_peer_reserved
 
                 if not eligible:
-                    cached = next((w for w in live_candidates if w.retained_case), None)
+                    cached = next(
+                        (w for w in non_peer_reserved if w.retained_case), None
+                    )
                     if cached is not None:
                         for cand in live_candidates:
                             if cand is not cached:
@@ -1050,7 +1201,7 @@ class SimPoolManager:
                             key=lambda w: w.episodes,
                             default=None,
                         )
-                        if self.environment in {"robolab", "robodojo"}
+                        if self.environment in {"robolab", "robodojo", "robouniverse"}
                         else None
                     )
                     if dirty is not None:
@@ -1112,6 +1263,7 @@ class SimPoolManager:
                     eligible,
                     key=lambda w: (
                         matches_case(w),
+                        1 if not w.retained_case else 0,
                         0 if (w.gpu is not None and w.gpu in avoid) else 1,
                         _affinity_bonus(w),
                         _eff_free(w),
@@ -1119,9 +1271,10 @@ class SimPoolManager:
                 )
             else:
                 chosen = max(
-                    live_candidates,
+                    non_peer_reserved,
                     key=lambda w: (
                         matches_case(w),
+                        1 if not w.retained_case else 0,
                         0 if (w.gpu is not None and w.gpu in avoid) else 1,
                         _affinity_bonus(w),
                     ),
@@ -1134,6 +1287,7 @@ class SimPoolManager:
             chosen.slots_capacity = max(1, effective_cap)
             chosen.active_task_key = task_key
             chosen.pending_opens += 1
+            self._claim_worker_case(chosen, preferred_case)
             if chosen.slots_capacity > 1:
                 self._cohort_workers.add(chosen)
 
@@ -1180,10 +1334,12 @@ class SimPoolManager:
             or not worker.alive
             or worker.proc.poll() is not None
         ):
+            self._release_worker_case(worker, notify=True)
             asyncio.create_task(self._replace_worker(worker))
             self._slot_notify.set()
             return True
         self._idle.put_nowait(worker)
+        self._release_worker_case(worker, notify=True)
         self._slot_notify.set()
         return False
 
@@ -1198,9 +1354,19 @@ class SimPoolManager:
             raise RuntimeError("SimPoolManager is sleeping; call /pool/wake first")
         avoid_gpus: set[int] = set()
         task = req.get("task") or {}
+        record_artifacts = bool(req.get("record_artifacts", False))
+        if (
+            self.environment == "robouniverse"
+            and not record_artifacts
+            and isinstance(task, dict)
+            and task.get("case")
+            and task.get("reuse_runtime") is None
+            and self.max_workers_per_case > 0
+        ):
+            task = {**task, "reuse_runtime": True}
+            req = {**req, "task": task}
         task_key = _task_affinity_key(self.environment, task)
         task_slot_cap = self._effective_task_slot_cap(task)
-        record_artifacts = bool(req.get("record_artifacts", False))
         preferred_case = (
             task.get("case")
             if isinstance(task, dict)
@@ -1377,20 +1543,12 @@ class SimPoolManager:
                 raise
         raise AssertionError("unreachable")
 
-    async def execute(
-        self, sid: str, name: str, arguments: dict[str, Any], *, finalize: bool = False
-    ) -> dict[str, Any]:
+    async def _dispatch_session_rpc(
+        self, sid: str, payload: dict[str, Any]
+    ) -> Any:
         worker = self._sessions.get(sid)
         if worker is None:
             raise KeyError(f"Unknown session {sid}")
-        payload: dict[str, Any] = {
-            "op": "execute",
-            "session_id": sid,
-            "name": name,
-            "arguments": arguments,
-        }
-        if finalize:
-            payload["finalize"] = True
         try:
             if self.execute_rpc_timeout_s > 0.0:
                 try:
@@ -1454,6 +1612,29 @@ class SimPoolManager:
                     f"execute on GPU {worker.gpu}: {exc}"
                 ) from exc
             raise
+
+    async def execute(
+        self, sid: str, name: str, arguments: dict[str, Any], *, finalize: bool = False
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "execute",
+            "session_id": sid,
+            "name": name,
+            "arguments": arguments,
+        }
+        if finalize:
+            payload["finalize"] = True
+        return await self._dispatch_session_rpc(sid, payload)
+
+    async def execute_batch(
+        self, sid: str, calls: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "op": "execute_batch",
+            "session_id": sid,
+            "calls": calls,
+        }
+        return await self._dispatch_session_rpc(sid, payload)
 
     async def close_cohort(self, cohort_id: str) -> dict[str, Any]:
         sids = [
@@ -1616,6 +1797,7 @@ class SimPoolManager:
         self._session_cohorts.clear()
         self._session_record_artifacts.clear()
         self._cohort_workers.clear()
+        self._active_case_workers.clear()
         while not self._idle.empty():
             self._idle.get_nowait()
         for worker in list(self._workers):

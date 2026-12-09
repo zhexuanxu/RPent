@@ -178,6 +178,7 @@ def _build_sim_cmd(
         cmd.extend(["--libero-type", str(sim_cfg["libero_type"])])
     for yaml_key, flag in (
         ("max_concurrent_opens", "--max-concurrent-opens"),
+        ("max_workers_per_case", "--max-workers-per-case"),
         ("min_free_vram_gb", "--min-free-vram-gb"),
         ("open_est_vram_gb", "--open-est-vram-gb"),
         ("open_vram_wait_timeout_s", "--open-vram-wait-timeout-s"),

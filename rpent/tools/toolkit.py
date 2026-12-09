@@ -315,7 +315,14 @@ class Toolkit:
     def list_tools(self) -> tuple[Tool, ...]:
         """Return the native declarations with run-specific descriptions resolved."""
         return tuple(
-            replace(tool, description=substitute(tool.description))
+            replace(
+                tool,
+                description=(
+                    substitute(tool.description)
+                    if "{output_dir}" in tool.description
+                    else tool.description
+                ),
+            )
             for tool in self._tools.values()
         )
 

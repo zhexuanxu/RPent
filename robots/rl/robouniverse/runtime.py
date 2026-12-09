@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -50,6 +51,131 @@ _PIPER_URDF_SHA256 = "fdc7d17b62be6e3315a93460cdb47baccd0aef1ae975b0e1a29437d79d
 _PIPER_X_URDF_SHA256 = (
     "7d4b9bcb49f9d337fa429a681c360af9a86a465ebd2d6d405aecfa0ddd7b20d8"
 )
+_FAST_KIT_FLAGS = (
+    "--/rtx/ambientOcclusion/enabled=false",
+    "--/rtx/reflections/enabled=false",
+    "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+    "--/rtx/materialDb/syncLoads=true",
+    "--/omni.kit.plugin/syncUsdLoads=true",
+)
+
+
+def _is_single_isolated_gpu(vis: str) -> bool:
+    v = vis.strip()
+    return (v.isdigit() and v != "0") or (
+        "," not in v and v.startswith(("GPU-", "MIG-"))
+    )
+
+
+def _remap_isolated_cuda_arg(dev: Any, vis: str | None = None) -> Any:
+    v = (os.environ.get("CUDA_VISIBLE_DEVICES", "") if vis is None else vis).strip()
+    if not _is_single_isolated_gpu(v):
+        return dev
+    if isinstance(dev, str):
+        s = dev.strip()
+        if s.startswith("cuda:") and s[5:].isdigit() and s != "cuda:0":
+            return "cuda:0"
+    if type(dev) is int and dev != 0:
+        return 0
+    return dev
+
+
+def _clamp_fast_render_resolution(
+    resolution: Any, render_quality: str | None = None
+) -> Any:
+    qual = (
+        os.environ.get("RPENT_RENDER_QUALITY", "")
+        if render_quality is None
+        else render_quality
+    ).strip().lower()
+    if (
+        qual != "fast"
+        or not isinstance(resolution, (tuple, list))
+        or len(resolution) != 2
+    ):
+        return resolution
+    try:
+        w, h = int(resolution[0]), int(resolution[1])
+    except (TypeError, ValueError):
+        return resolution
+    longest = max(w, h)
+    if longest <= 640 or w <= 0 or h <= 0:
+        return resolution
+    scale = 640.0 / float(longest)
+    w_fast = max(2, int(round(w * scale / 2.0)) * 2)
+    h_fast = max(2, int(round(h * scale / 2.0)) * 2)
+    return (w_fast, h_fast) if isinstance(resolution, tuple) else [w_fast, h_fast]
+
+
+def _resolve_live_camera_path(
+    stage: Any, rp_path: str, default_cam_path: str, usd_render_mod: Any = None
+) -> str:
+    try:
+        if usd_render_mod is None:
+            from pxr import UsdRender as usd_render_mod
+        rp_prim = stage.GetPrimAtPath(rp_path)
+        if rp_prim and rp_prim.IsValid():
+            targets = usd_render_mod.Product(rp_prim).GetCameraRel().GetTargets()
+            if targets:
+                live_path = str(targets[0])
+                if live_path:
+                    return live_path
+    except Exception:
+        pass
+    return default_cam_path
+
+
+def _classify_camera_role_name(cam_path: str) -> str:
+    low = cam_path.lower()
+    if any(
+        tok in low
+        for tok in ("wrist", "hand", "link6", "gripper", "panda_link", "tool")
+    ):
+        return "wrist"
+    return "external"
+
+
+def _write_rgbd_capture_slot(
+    *,
+    rgbd_dir: Path,
+    rp_slot_ids: dict[tuple[str, str], int],
+    rp_key: str,
+    cam_path: str,
+    rgb_u8: np.ndarray,
+    depth_m: np.ndarray,
+    c2w: np.ndarray,
+    usd_camera: dict[str, float],
+    seq: int,
+    native_shape: list[int] | None = None,
+) -> int:
+    h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+    rgb_sha1 = hashlib.sha1(
+        np.ascontiguousarray(rgb_u8[::16, ::16, :3]).tobytes()
+    ).hexdigest()
+    slot_id = rp_slot_ids.setdefault((rp_key, cam_path), len(rp_slot_ids))
+    rgbd_dir.mkdir(parents=True, exist_ok=True)
+    bin_tmp = rgbd_dir / f".slot_{slot_id}.bin.tmp.{os.getpid()}"
+    bin_dst = rgbd_dir / f"slot_{slot_id}.bin"
+    bin_tmp.write_bytes(np.ascontiguousarray(depth_m, dtype=np.float32).tobytes())
+    os.replace(bin_tmp, bin_dst)
+
+    meta_payload: dict[str, Any] = {
+        "slot_id": slot_id,
+        "seq": seq,
+        "role_hint": _classify_camera_role_name(cam_path),
+        "camera_path": cam_path,
+        "shape": [h, w],
+        "rgb_sha1": rgb_sha1,
+        "camera_to_world": np.asarray(c2w, dtype=np.float64).tolist(),
+        "usd_camera": usd_camera,
+    }
+    if native_shape is not None:
+        meta_payload["native_shape"] = native_shape
+    json_tmp = rgbd_dir / f".slot_{slot_id}.json.tmp.{os.getpid()}"
+    json_dst = rgbd_dir / f"slot_{slot_id}.json"
+    json_tmp.write_text(json.dumps(meta_payload), encoding="utf-8")
+    os.replace(json_tmp, json_dst)
+    return slot_id
 
 _SITECUSTOMIZE_CODE = """\
 import hashlib
@@ -303,7 +429,14 @@ def _patch_pil_image_module(mod) -> None:
     orig_save = img_cls.save
 
     def _fast_save(self, fp, format=None, **params):
-        if _is_probe_path(fp):
+        size = getattr(self, "size", None)
+        is_empty_img = (
+            isinstance(size, tuple)
+            and len(size) == 2
+            and (int(size[0]) <= 0 or int(size[1]) <= 0)
+            and isinstance(fp, (str, os.PathLike))
+        )
+        if _is_probe_path(fp) or is_empty_img:
             p = Path(os.fspath(fp))
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(_TINY_PNG)
@@ -367,6 +500,7 @@ def _try_capture_mounts(*, from_rgb: bool = False) -> None:
 
 
 _orig_mp_send = _mp_conn._ConnectionBase.send
+_orig_mp_poll = _mp_conn._ConnectionBase.poll
 
 
 def _patched_mp_send(self, obj):
@@ -375,7 +509,14 @@ def _patched_mp_send(self, obj):
     return _orig_mp_send(self, obj)
 
 
+def _patched_mp_poll(self, timeout=0.0):
+    if isinstance(timeout, (int, float)) and 120.0 <= float(timeout) < 280.0:
+        timeout = 280.0
+    return _orig_mp_poll(self, timeout)
+
+
 _mp_conn._ConnectionBase.send = _patched_mp_send
+_mp_conn._ConnectionBase.poll = _patched_mp_poll
 
 _orig_os_write = os.write
 
@@ -394,6 +535,64 @@ def _patched_os_write(fd, data):
 os.write = _patched_os_write
 
 _orig_pickle_dumps = _pickle.dumps
+_orig_pickle_dump = _pickle.dump
+_orig_pickle_load = _pickle.load
+
+
+class _ExactRawPipeIO:
+    # Prevent short-read UnpicklingError on unbuffered os.fdopen(..., buffering=0) pipes.
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            return self._raw.read()
+        chunks = []
+        rem = int(n)
+        while rem > 0:
+            c = self._raw.read(rem)
+            if not c:
+                break
+            chunks.append(c)
+            rem -= len(c)
+        return b"".join(chunks)
+
+    def readinto(self, b) -> int:
+        mv = memoryview(b).cast("B")
+        pos = 0
+        total = len(mv)
+        while pos < total:
+            nr = self._raw.readinto(mv[pos:])
+            if not nr:
+                break
+            pos += nr
+        return pos
+
+    def readline(self, limit: int = -1) -> bytes:
+        return self._raw.readline(limit)
+
+    def write(self, b) -> int:
+        mv = memoryview(b).cast("B")
+        pos = 0
+        total = len(mv)
+        while pos < total:
+            nw = self._raw.write(mv[pos:])
+            if not nw:
+                break
+            pos += nw
+        return pos
+
+    def flush(self) -> None:
+        self._raw.flush()
+
+
+def _wrap_raw_pipe(file_obj):
+    import io as _io
+
+    if isinstance(file_obj, _io.RawIOBase):
+        return _ExactRawPipeIO(file_obj)
+    return file_obj
 
 
 def _patched_pickle_dumps(obj, *args, **kwargs):
@@ -402,7 +601,19 @@ def _patched_pickle_dumps(obj, *args, **kwargs):
     return _orig_pickle_dumps(obj, *args, **kwargs)
 
 
+def _patched_pickle_dump(obj, file, *args, **kwargs):
+    if _should_capture_ipc():
+        _try_capture_mounts(from_rgb=False)
+    return _orig_pickle_dump(obj, _wrap_raw_pipe(file), *args, **kwargs)
+
+
+def _patched_pickle_load(file, *args, **kwargs):
+    return _orig_pickle_load(_wrap_raw_pipe(file), *args, **kwargs)
+
+
 _pickle.dumps = _patched_pickle_dumps
+_pickle.dump = _patched_pickle_dump
+_pickle.load = _patched_pickle_load
 
 
 def _to_numpy(raw):
@@ -458,7 +669,19 @@ def _on_rgb_captured(ann, rgb_u8) -> None:
     stage = omni.usd.get_context().get_stage()
     if stage is None:
         return
+    rp_path = info.get("rp_path", rp_key)
     cam_path = info["camera_path"]
+    try:
+        from pxr import UsdRender
+        rp_prim = stage.GetPrimAtPath(rp_path)
+        if rp_prim and rp_prim.IsValid():
+            targets = UsdRender.Product(rp_prim).GetCameraRel().GetTargets()
+            if targets:
+                live_cam = str(targets[0])
+                if live_cam:
+                    cam_path = live_cam
+    except Exception:
+        pass
     cam_prim = stage.GetPrimAtPath(cam_path)
     if not cam_prim or not cam_prim.IsValid():
         return
@@ -481,7 +704,7 @@ def _on_rgb_captured(ann, rgb_u8) -> None:
     rgb_sha1 = hashlib.sha1(
         _np.ascontiguousarray(rgb_u8[::16, ::16, :3]).tobytes()
     ).hexdigest()
-    slot_id = _RP_SLOT_IDS.setdefault(rp_key, len(_RP_SLOT_IDS))
+    slot_id = _RP_SLOT_IDS.setdefault((rp_key, cam_path), len(_RP_SLOT_IDS))
     _STATE["capture_seq"] += 1
     seq = _STATE["capture_seq"]
 
@@ -508,6 +731,8 @@ def _on_rgb_captured(ann, rgb_u8) -> None:
             "vao": vao,
         },
     }
+    if info.get("native_shape") is not None:
+        meta_payload["native_shape"] = info["native_shape"]
     json_tmp = rgbd_dir / f".slot_{slot_id}.json.tmp.{os.getpid()}"
     json_dst = rgbd_dir / f"slot_{slot_id}.json"
     json_tmp.write_text(json.dumps(meta_payload), encoding="utf-8")
@@ -615,14 +840,42 @@ def _patch_replicator() -> None:
                 except Exception:
                     pass
 
+    def _prune_stale_sdg_activated_nodes() -> None:
+        # Isaac Sim 5.1 SyntheticData.product.destroy() / warm reopen can leave dead
+        # Py_Node handles in _graphNodes and stale paths in _activatedNodePaths.
+        try:
+            from omni.syntheticdata import SyntheticData
+
+            sdg = SyntheticData.Get()
+            graph_nodes = getattr(sdg, "_graphNodes", None)
+            activated = getattr(sdg, "_activatedNodePaths", None)
+            if isinstance(graph_nodes, dict):
+                for np_key, node in list(graph_nodes.items()):
+                    dead = False
+                    try:
+                        if hasattr(node, "is_valid") and not node.is_valid():
+                            dead = True
+                        elif hasattr(node, "get_attributes"):
+                            node.get_attributes()
+                    except Exception:
+                        dead = True
+                    if dead:
+                        graph_nodes.pop(np_key, None)
+            if isinstance(graph_nodes, dict) and isinstance(activated, list):
+                sdg._activatedNodePaths[:] = [p for p in activated if p in graph_nodes]
+        except Exception:
+            pass
+
     def _wrap_color_annotator(ann):
         if getattr(ann, "_rpent_color_wrapped", False):
             return ann
         ann._rpent_color_wrapped = True
         orig_attach = ann.attach
+        orig_detach = getattr(ann, "detach", None)
         orig_get_data = ann.get_data
 
         def _wrapped_attach(render_products, *a, **kw):
+            _prune_stale_sdg_activated_nodes()
             res = orig_attach(render_products, *a, **kw)
             try:
                 items = (
@@ -647,6 +900,25 @@ def _patch_replicator() -> None:
                     rep.orchestrator.step(delta_time=0.0, rt_subframes=1, pause_timeline=False)
                     raw = orig_get_data(*a, **kw)
                     arr = _to_numpy(raw)
+                if arr is None or arr.size == 0:
+                    try:
+                        import carb.settings
+                        import omni.kit.app
+
+                        s_cfg = carb.settings.get_settings()
+                        prev_ps = s_cfg.get("/app/player/playSimulations")
+                        s_cfg.set_bool("/app/player/playSimulations", False)
+                        try:
+                            for _ in range(2):
+                                omni.kit.app.get_app().update()
+                            rep.orchestrator.step(delta_time=0.0, rt_subframes=2, pause_timeline=False)
+                        finally:
+                            if prev_ps is not None:
+                                s_cfg.set_bool("/app/player/playSimulations", bool(prev_ps))
+                        raw = orig_get_data(*a, **kw)
+                        arr = _to_numpy(raw)
+                    except Exception:
+                        pass
                 if (
                     arr is not None
                     and arr.ndim == 3
@@ -664,15 +936,69 @@ def _patch_replicator() -> None:
                         else:
                             raw = arr
                     _on_rgb_captured(ann, arr[:, :, :3])
+                    rp_key = _ANN_RP.get(id(ann))
+                    rp_meta = _RP_INFO.get(rp_key) if rp_key else None
+                    nat_hw = rp_meta.get("native_shape") if rp_meta else None
+                    if (
+                        isinstance(nat_hw, list)
+                        and len(nat_hw) == 2
+                        and [int(arr.shape[0]), int(arr.shape[1])] != [int(nat_hw[0]), int(nat_hw[1])]
+                    ):
+                        import numpy as _np_up
+
+                        h_f, w_f = int(arr.shape[0]), int(arr.shape[1])
+                        h_o, w_o = int(nat_hw[0]), int(nat_hw[1])
+                        iy = (_np_up.arange(h_o) * h_f) // h_o
+                        ix = (_np_up.arange(w_o) * w_f) // w_o
+                        arr_up = arr[iy][:, ix]
+                        if isinstance(raw, dict) and "data" in raw:
+                            raw = {**raw, "data": arr_up}
+                        else:
+                            raw = arr_up
             except Exception:
                 pass
             return raw
 
+        if callable(orig_detach):
+            def _wrapped_detach(*a, **kw):
+                _prune_stale_sdg_activated_nodes()
+                try:
+                    return orig_detach(*a, **kw)
+                except Exception:
+                    _prune_stale_sdg_activated_nodes()
+                    return None
+
+            ann.detach = _wrapped_detach
         ann.attach = _wrapped_attach
         ann.get_data = _wrapped_get_data
         return ann
 
+    def _clamp_res(res):
+        if os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() != "fast":
+            return res, None
+        if not isinstance(res, (tuple, list)) or len(res) != 2:
+            return res, None
+        try:
+            w_orig, h_orig = int(res[0]), int(res[1])
+        except (TypeError, ValueError):
+            return res, None
+        longest = max(w_orig, h_orig)
+        if longest <= 640 or w_orig <= 0 or h_orig <= 0:
+            return res, None
+        scale = 640.0 / float(longest)
+        w_fast = max(2, int(round(w_orig * scale / 2.0)) * 2)
+        h_fast = max(2, int(round(h_orig * scale / 2.0)) * 2)
+        clamped = (w_fast, h_fast) if isinstance(res, tuple) else [w_fast, h_fast]
+        return clamped, [h_orig, w_orig]
+
     def _wrapped_render_product(*args, **kwargs):
+        native_shape = None
+        if len(args) >= 2:
+            clamped, native_shape = _clamp_res(args[1])
+            args = (args[0], clamped, *args[2:])
+        elif "resolution" in kwargs:
+            clamped, native_shape = _clamp_res(kwargs["resolution"])
+            kwargs = {**kwargs, "resolution": clamped}
         rp = orig_rp(*args, **kwargs)
         try:
             cam_arg = args[0] if args else kwargs.get("camera")
@@ -682,6 +1008,7 @@ def _patch_replicator() -> None:
                 else str(cam_arg)
             )
             rp_path = str(getattr(rp, "path", rp))
+            _prune_stale_sdg_activated_nodes()
             depth_ann = orig_get_ann("distance_to_image_plane")
             depth_ann.attach([rp])
             _RP_INFO[rp_path] = {
@@ -689,8 +1016,29 @@ def _patch_replicator() -> None:
                 "rp_path": rp_path,
                 "camera_path": cam_path,
                 "depth_ann": depth_ann,
+                "native_shape": native_shape,
             }
             _RP_BY_OBJ[id(rp)] = rp_path
+            orig_destroy = getattr(rp, "destroy", None)
+            if callable(orig_destroy) and not getattr(rp, "_rpent_destroy_wrapped", False):
+                def _wrapped_rp_destroy(*da, _d_ann=depth_ann, _rp_p=rp_path, _orig_d=orig_destroy, **dkw):
+                    _RP_INFO.pop(_rp_p, None)
+                    try:
+                        if hasattr(_d_ann, "detach"):
+                            _d_ann.detach([_rp_p])
+                    except Exception:
+                        pass
+                    _prune_stale_sdg_activated_nodes()
+                    try:
+                        return _orig_d(*da, **dkw)
+                    finally:
+                        _prune_stale_sdg_activated_nodes()
+
+                try:
+                    rp.destroy = _wrapped_rp_destroy
+                    rp._rpent_destroy_wrapped = True
+                except Exception:
+                    pass
         except Exception:
             pass
         return rp
@@ -706,13 +1054,22 @@ def _patch_replicator() -> None:
     rep.orchestrator.step = _wrapped_orch_step
 
 
+def _is_single_isolated_gpu(vis: str) -> bool:
+    v = vis.strip()
+    return (v.isdigit() and v != "0") or (
+        "," not in v and v.startswith(("GPU-", "MIG-"))
+    )
+
+
 def _remap_isolated_cuda_arg(dev):
     vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    if not (vis.isdigit() and vis != "0"):
+    if not _is_single_isolated_gpu(vis):
         return dev
-    if isinstance(dev, str) and dev.strip() == f"cuda:{vis}":
-        return "cuda:0"
-    if type(dev) is int and dev == int(vis):
+    if isinstance(dev, str):
+        s = dev.strip()
+        if s.startswith("cuda:") and s[5:].isdigit() and s != "cuda:0":
+            return "cuda:0"
+    if type(dev) is int and dev != 0:
         return 0
     return dev
 
@@ -782,14 +1139,33 @@ def _patch_simulation_app(mod) -> None:
         if kw_extra is not None:
             extra.extend(kw_extra)
         existing = set(extra)
-        for flag in (*PEAR_ISAAC_KIT_FLAGS, "--/physics/updateToUsd=true"):
+        kit_user_cache = os.environ.get("OMNI_KIT_USER_CACHE", "").strip()
+        if (
+            kit_user_cache
+            and "--portable-root" not in existing
+            and not any(str(a).startswith("--portable-root=") for a in extra)
+        ):
+            extra.extend(["--portable-root", kit_user_cache])
+            existing.add("--portable-root")
+        fast_flags = (
+            (
+                "--/rtx/ambientOcclusion/enabled=false",
+                "--/rtx/reflections/enabled=false",
+                "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+                "--/rtx/materialDb/syncLoads=true",
+                "--/omni.kit.plugin/syncUsdLoads=true",
+            )
+            if os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() == "fast"
+            else ()
+        )
+        for flag in (*PEAR_ISAAC_KIT_FLAGS, *fast_flags, "--/physics/updateToUsd=true"):
             if flag not in existing:
                 extra.append(flag)
         cfg["extra_args"] = extra
         orig_init(self, cfg, experience, *args, **kwargs)
         vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-        if vis.isdigit() and vis != "0":
-            if os.environ.get("EMBODY_SIM_GPU") == vis:
+        if _is_single_isolated_gpu(vis):
+            if os.environ.get("EMBODY_SIM_GPU", "").strip() not in ("", "0"):
                 os.environ["EMBODY_SIM_GPU"] = "0"
             try:
                 frame = sys._getframe(1)
@@ -904,23 +1280,43 @@ def _send(connection: socket.socket, value: Any) -> None:
 def _environment_for_kit(gpu: int | None) -> tuple[int, dict[str, str]]:
     env = dict(os.environ)
     visible = env.get("CUDA_VISIBLE_DEVICES", "").strip()
-    if visible:
-        devices = visible.split(",")
-        if not all(device.strip().isdigit() for device in devices):
-            raise ValueError(
-                "RoboUniverse's Kit runtime requires numeric CUDA device indices"
-            )
+    mps_pipe = env.get("CUDA_MPS_PIPE_DIRECTORY", "").strip()
+    is_uuid_or_mps = (
+        ("," not in visible and visible.startswith(("GPU-", "MIG-")))
+        or (bool(mps_pipe) and bool(visible))
+    )
+    if is_uuid_or_mps:
         if gpu is None:
-            gpu = int(devices[0])
-        env.pop("CUDA_VISIBLE_DEVICES")
-    device = 0 if gpu is None else gpu
-    if type(device) is not int or device < 0:
-        raise ValueError("RoboUniverse GPU index must be a nonnegative integer")
-    # Isolate single physical GPU for CUDA/Warp while SimulationApp binds Vulkan active_gpu=device.
-    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    env["CUDA_VISIBLE_DEVICES"] = str(device)
-    env["RPENT_PHYSICAL_GPU"] = str(device)
-    env["EMBODY_SIM_GPU"] = str(device)
+            phys_hint = (
+                env.get("RPENT_PHYSICAL_GPU", "").strip()
+                or env.get("EMBODY_SIM_GPU", "").strip()
+            )
+            gpu = int(phys_hint) if phys_hint.isdigit() else 0
+        device = 0 if gpu is None else gpu
+        if type(device) is not int or device < 0:
+            raise ValueError("RoboUniverse GPU index must be a nonnegative integer")
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = visible
+        env["RPENT_PHYSICAL_GPU"] = str(device)
+        env["EMBODY_SIM_GPU"] = str(device)
+    else:
+        if visible:
+            devices = visible.split(",")
+            if not all(device_tok.strip().isdigit() for device_tok in devices):
+                raise ValueError(
+                    "RoboUniverse's Kit runtime requires numeric CUDA device indices"
+                )
+            if gpu is None:
+                gpu = int(devices[0])
+            env.pop("CUDA_VISIBLE_DEVICES")
+        device = 0 if gpu is None else gpu
+        if type(device) is not int or device < 0:
+            raise ValueError("RoboUniverse GPU index must be a nonnegative integer")
+        # Isolate single physical GPU for CUDA/Warp while SimulationApp binds Vulkan active_gpu=device.
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = str(device)
+        env["RPENT_PHYSICAL_GPU"] = str(device)
+        env["EMBODY_SIM_GPU"] = str(device)
     if Path("/etc/vulkan/icd.d/nvidia_icd.json").is_file():
         env.setdefault("VK_ICD_FILENAMES", "/etc/vulkan/icd.d/nvidia_icd.json")
     env.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
@@ -991,11 +1387,16 @@ class RoboUniverseSession:
         if os.sep in interpreter:
             interpreter = os.path.abspath(interpreter)
         isaac_cache_root = env.get("RPENT_ISAAC_CACHE_ROOT", "").strip()
-        if (
-            scratch_parent is None
-            and isaac_cache_root
+        scratch_str = "" if scratch_parent is None else str(scratch_parent)
+        use_cache_root_scratch = bool(
+            isaac_cache_root
             and Path(isaac_cache_root).is_dir()
-        ):
+            and (
+                scratch_parent is None
+                or scratch_str.startswith("/tmp/rpent-robouniverse-pool-")
+            )
+        )
+        if use_cache_root_scratch:
             scratch: Path | None = Path(isaac_cache_root) / "ru_scratch"
         else:
             scratch = (
@@ -1003,6 +1404,8 @@ class RoboUniverseSession:
                 if scratch_parent is None
                 else Path(scratch_parent).expanduser().resolve()
             )
+        if env.get("MALLOC_ARENA_MAX") in ("1", "2"):
+            env["MALLOC_ARENA_MAX"] = "8"
         if scratch is not None:
             scratch.mkdir(parents=True, exist_ok=True)
         self._connection: socket.socket | None = None
@@ -1013,11 +1416,11 @@ class RoboUniverseSession:
         work_dir = Path(self._directory.name)
 
         pear_cache_dir = work_dir / "_pear_cache"
-        tmpl_dir = (
-            Path(isaac_cache_root) / "templates" / "robolab"
-            if isaac_cache_root
-            else None
-        )
+        tmpl_dir: Path | None = None
+        if isaac_cache_root:
+            ru_tmpl = Path(isaac_cache_root) / "templates" / "robouniverse"
+            rl_tmpl = Path(isaac_cache_root) / "templates" / "robolab"
+            tmpl_dir = ru_tmpl if ru_tmpl.is_dir() else rl_tmpl
         try:
             from robots.rl.pool.isaac_pear import prepare_isaac_worker_cache
 
@@ -1350,6 +1753,7 @@ def _resolve_intrinsic_K(
     usd_cam: dict[str, Any] | None,
     height: int,
     width: int,
+    native_shape: Sequence[int] | None = None,
 ) -> list[list[float]] | None:
     """Resolve 3x3 pinhole intrinsic_K from camera_calibration.json validated against UsdGeom.Camera."""
     fx_usd: float | None = None
@@ -1387,6 +1791,12 @@ def _resolve_intrinsic_K(
                     and len(res) == 2
                 ):
                     cal_w, cal_h = res[0], res[1]
+                if (
+                    (cal_w is None or cal_h is None)
+                    and native_shape is not None
+                    and len(native_shape) == 2
+                ):
+                    cal_h, cal_w = int(native_shape[0]), int(native_shape[1])
                 if cal_w and cal_h and (int(cal_w) != width or int(cal_h) != height):
                     K[0, :] *= width / float(cal_w)
                     K[1, :] *= height / float(cal_h)
@@ -1485,6 +1895,7 @@ def _collect_rgbd_for_observation(
             chosen.get("usd_camera"),
             h,
             w,
+            native_shape=chosen.get("native_shape"),
         )
         c2w = chosen.get("camera_to_world")
         if intrinsic_K is None or c2w is None:
@@ -1513,6 +1924,13 @@ def _public_observation(
             raise ValueError(
                 f"Expected an H×W×3 uint8 RGB image for camera {camera_id!r}"
             )
+        if os.environ.get("RPENT_RENDER_QUALITY", "").strip().lower() == "fast":
+            h_o, w_o = int(image.shape[0]), int(image.shape[1])
+            w_f, h_f = _clamp_fast_render_resolution((w_o, h_o), "fast")
+            if (h_o, w_o) != (h_f, w_f):
+                iy_inv = (np.arange(h_f) * h_o + h_f - 1) // h_f
+                ix_inv = (np.arange(w_f) * w_o + w_f - 1) // w_f
+                image = image[iy_inv][:, ix_inv]
         rgb[role] = np.ascontiguousarray(image)
     joint_position = np.asarray(raw["proprio"]["joint_position"], dtype=np.float64)
     if (
@@ -2020,14 +2438,55 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
     )
     obj_pts: list[list[float]] = []
     support_pts: list[list[float]] = []
+    table_top_candidates: list[float] = []
+    wrist_camera_arm: str | None = None
+    mount_origin = np.mean(
+        [np.asarray(entry["mount_xyz_m"], dtype=np.float64) for entry in mounts.values()],
+        axis=0,
+    )
+    bbox_cache = None
+    try:
+        bbox_cache = UsdGeom.BBoxCache(
+            Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.proxy]
+        )
+    except Exception:
+        bbox_cache = None
     for prim in stage.Traverse(predicate):
-        p_low = str(prim.GetPath()).lower()
+        p_str = str(prim.GetPath())
+        p_low = p_str.lower()
+        if prim.IsA(UsdGeom.Camera) and _classify_camera_role_name(p_str) == "wrist":
+            if robot == "agilex" and wrist_camera_arm is None:
+                has_left = "left" in p_low
+                has_right = "right" in p_low
+                if has_left and not has_right:
+                    wrist_camera_arm = "left"
+                elif has_right and not has_left:
+                    wrist_camera_arm = "right"
+            elif robot == "franka":
+                wrist_camera_arm = "single"
         if any(tok in p_low for tok in robot_tokens) or any(
             tok in p_low for tok in ignore_tokens
         ):
             continue
         name_low = prim.GetName().lower()
         is_rigid = prim.HasAPI(UsdPhysics.RigidBodyAPI)
+        is_table_surface = any(
+            tok in name_low for tok in ("table", "desk", "counter", "workbench")
+        )
+        if is_table_surface and bbox_cache is not None and not is_rigid:
+            try:
+                extent = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
+                if not extent.IsEmpty():
+                    mid = np.asarray(extent.GetMidpoint(), dtype=np.float64) * stage_scale
+                    top_z = float(extent.GetMax()[2]) * stage_scale
+                    if (
+                        np.isfinite(top_z)
+                        and np.linalg.norm(mid[:2] - mount_origin[:2]) <= 2.5
+                        and -0.8 <= (top_z - mount_origin[2]) <= 0.8
+                    ):
+                        table_top_candidates.append(top_z)
+            except Exception:
+                pass
         is_support_or_soft = any(
             name_low == tok or name_low.startswith(tok)
             for tok in (
@@ -2060,10 +2519,19 @@ def _robot_mounts(robot: str) -> dict[str, Any]:
         elif is_support_or_soft:
             support_pts.append(pt)
     chosen_pts = obj_pts or support_pts
-    if chosen_pts:
-        ws_xyz = np.median(np.asarray(chosen_pts, dtype=np.float64), axis=0).tolist()
-        for entry in mounts.values():
+    ws_xyz = (
+        np.median(np.asarray(chosen_pts, dtype=np.float64), axis=0).tolist()
+        if chosen_pts
+        else None
+    )
+    resolved_table_z = max(table_top_candidates) if table_top_candidates else None
+    for entry in mounts.values():
+        if ws_xyz is not None:
             entry["workspace_xyz_m"] = ws_xyz
+        if resolved_table_z is not None:
+            entry["table_top_z_m"] = round(float(resolved_table_z), 6)
+        if wrist_camera_arm is not None:
+            entry["wrist_camera_arm"] = wrist_camera_arm
     return mounts
 
 

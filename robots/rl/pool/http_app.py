@@ -30,7 +30,11 @@ from robots.rl.pool.manager import SimPoolManager
 from robots.rl.pool.router import SimPoolRouter, _wants_binary
 from robots.rl.pool.vram import SimPoolCapacityError
 from robots.rl.pool.worker import WorkerInfrastructureError
-from robots.rl.protocol.wire import BINARY_EXECUTE_MEDIA_TYPE, pack_execute_response
+from robots.rl.protocol.wire import (
+    BINARY_EXECUTE_MEDIA_TYPE,
+    pack_execute_batch_response,
+    pack_execute_response,
+)
 
 
 class OpenRequest(BaseModel):
@@ -39,6 +43,7 @@ class OpenRequest(BaseModel):
     max_episode_steps: int = 10000
     image_size: int | None = None
     max_actions_per_call: PositiveInt | None = 4
+    max_parallel_read_calls: PositiveInt = 8
     native_image_size: bool = False
     reasoning: bool = True
     include_jaw_mm: bool = False
@@ -63,6 +68,10 @@ class ExecuteRequest(BaseModel):
     finalize: bool = False
 
 
+class ExecuteBatchRequest(BaseModel):
+    calls: list[ExecuteRequest]
+
+
 def _encode_image_response(result: dict[str, Any], accept: str) -> Any:
     images: list[bytes] = result.pop("images", [])
     if _wants_binary(accept):
@@ -72,6 +81,18 @@ def _encode_image_response(result: dict[str, Any], accept: str) -> Any:
         )
     result["images_b64"] = [base64.b64encode(img).decode("ascii") for img in images]
     return result
+
+
+def _encode_batch_image_response(results: list[dict[str, Any]], accept: str) -> Any:
+    images_per_call: list[list[bytes]] = [r.pop("images", []) for r in results]
+    if _wants_binary(accept):
+        return Response(
+            content=pack_execute_batch_response(results, images_per_call),
+            media_type=BINARY_EXECUTE_MEDIA_TYPE,
+        )
+    for res, imgs in zip(results, images_per_call, strict=True):
+        res["images_b64"] = [base64.b64encode(img).decode("ascii") for img in imgs]
+    return {"results": results}
 
 
 def _worker_error(exc: WorkerInfrastructureError) -> HTTPException:
@@ -203,6 +224,37 @@ def create_app(manager: SimPoolManager) -> FastAPI:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return _encode_image_response(result, request.headers.get("accept", ""))
 
+    @app.post("/sessions/{session_id}/execute_batch")
+    async def execute_batch(
+        session_id: str, req: ExecuteBatchRequest, request: Request
+    ):
+        if not 1 <= len(req.calls) <= 16:
+            raise HTTPException(
+                status_code=422,
+                detail="execute_batch requires between 1 and 16 calls",
+            )
+        if any(c.finalize for c in req.calls):
+            raise HTTPException(
+                status_code=422,
+                detail="execute_batch does not allow finalize=True",
+            )
+        try:
+            results = await manager.execute_batch(
+                session_id,
+                [{"name": c.name, "arguments": c.arguments} for c in req.calls],
+            )
+        except asyncio.CancelledError as exc:
+            raise HTTPException(status_code=499, detail=str(exc)) from exc
+        except WorkerInfrastructureError as exc:
+            raise _worker_error(exc) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SimPoolCapacityError as exc:
+            raise _capacity_error(exc, manager.environment) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return _encode_batch_image_response(results, request.headers.get("accept", ""))
+
     return app
 
 
@@ -261,6 +313,18 @@ def create_router_app(router: SimPoolRouter) -> FastAPI:
         accept = request.headers.get("accept", "")
         try:
             status_code, content, media_type = await router.execute(
+                session_id, raw_body, accept
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(content=content, status_code=status_code, media_type=media_type)
+
+    @app.post("/sessions/{session_id}/execute_batch")
+    async def execute_batch(session_id: str, request: Request):
+        raw_body = await request.body()
+        accept = request.headers.get("accept", "")
+        try:
+            status_code, content, media_type = await router.execute_batch(
                 session_id, raw_body, accept
             )
         except KeyError as exc:

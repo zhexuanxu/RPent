@@ -38,6 +38,7 @@ from scipy.spatial.transform import Rotation
 
 from robots.rl.geometry import Coordinates, display_shape, grasp_axes
 from robots.rl.perception import RecordedPerception
+from robots.rl.sim2real import Sim2RealPerturbationConfig
 from robots.rl.units import CENTIMETERS
 from rpent.tools import ToolResult
 
@@ -958,7 +959,11 @@ class RoboPaintRLPrimitives(RecordedPerception):
     defer_unrecorded_capture = True
 
     def __init__(self, **kwargs: Any):
-        self._init_perception(**kwargs)
+        kwargs.pop("sim2real", None)
+        self._init_perception(
+            sim2real=Sim2RealPerturbationConfig(enabled=False), **kwargs
+        )
+        self._perturber = None
         self.coordinates = brush_coordinates()
         self.contact_blocked = False
         self.stalled_retreat_count = 0
@@ -1009,6 +1014,8 @@ class RoboPaintRLPrimitives(RecordedPerception):
         """
         del config, episode_seed
         self.sim2real = None
+        self._sim2real_cfg = Sim2RealPerturbationConfig(enabled=False)
+        self._perturber = None
 
     def _display_shape(self, native_shape: tuple[int, int]) -> tuple[int, int]:
         return display_shape(native_shape, self.display_size)

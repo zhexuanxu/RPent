@@ -133,6 +133,7 @@ def main() -> None:
     p_serve.add_argument("--sleepable", action="store_true")
     p_serve.add_argument("--max-concurrent-spawns", type=int, default=16)
     p_serve.add_argument("--max-concurrent-opens", type=int, default=None)
+    p_serve.add_argument("--max-workers-per-case", type=int, default=None)
     p_serve.add_argument("--min-free-vram-gb", type=float, default=None)
     p_serve.add_argument("--open-est-vram-gb", type=float, default=None)
     p_serve.add_argument("--open-vram-wait-timeout-s", type=float, default=15.0)
@@ -216,6 +217,7 @@ def main() -> None:
         sleepable=args.sleepable,
         max_concurrent_spawns=args.max_concurrent_spawns,
         max_concurrent_opens=args.max_concurrent_opens,
+        max_workers_per_case=args.max_workers_per_case,
         min_free_vram_gb=args.min_free_vram_gb,
         open_est_vram_gb=args.open_est_vram_gb,
         open_vram_wait_timeout_s=args.open_vram_wait_timeout_s,

@@ -1319,7 +1319,7 @@ class RoboDojoEpisodeRuntime:
                 "step": int(env.take_action_cnt[slot_id]),
                 "step_limit": int(env.step_lim),
                 "success": False,
-                "score": _read_robodojo_progress_score(env, slot_id),
+                "score": 0.0,
                 "env_end_reason": "unstable",
             }
         try:
@@ -1330,7 +1330,7 @@ class RoboDojoEpisodeRuntime:
                 "step": int(env.take_action_cnt[slot_id]),
                 "step_limit": int(env.step_lim),
                 "success": False,
-                "score": _read_robodojo_progress_score(env, slot_id),
+                "score": 0.0,
                 "env_end_reason": "unstable",
             }
         return {

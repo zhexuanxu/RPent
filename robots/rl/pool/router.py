@@ -453,6 +453,38 @@ class SimPoolRouter:
         media_type = resp.headers.get("content-type", "application/json")
         return resp.status_code, resp.content, media_type
 
+    async def execute_batch(
+        self, session_id: str, raw_body: bytes, accept: str
+    ) -> tuple[int, bytes, str]:
+        assert self._client is not None
+        entry = self._sessions.get(session_id)
+        if entry is None:
+            raise KeyError(f"Unknown session {session_id}")
+        backend, _ = entry
+        headers = {"Content-Type": "application/json"}
+        if accept:
+            headers["Accept"] = accept
+        try:
+            resp = await self._client.post(
+                f"{backend}/sessions/{session_id}/execute_batch",
+                content=raw_body,
+                headers=headers,
+            )
+        except httpx.TransportError as exc:
+            logger.warning(
+                "SimPoolRouter(%s) transport error execute_batch session %s on %s: %s",
+                self.environment,
+                session_id,
+                backend,
+                exc,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=f"Backend {backend} transport error on execute_batch: {exc}",
+            ) from exc
+        media_type = resp.headers.get("content-type", "application/json")
+        return resp.status_code, resp.content, media_type
+
     async def close_session(self, session_id: str) -> dict[str, Any]:
         assert self._client is not None
         entry = self._sessions.pop(session_id, None)

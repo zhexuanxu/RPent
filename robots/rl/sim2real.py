@@ -294,7 +294,7 @@ class Sim2RealPerturber:
             cam_pts = cam_pts * scale[..., None]
 
         # 5) Per-episode hand-eye calibration residual jitter.
-        jittered_c2w = (self._extrinsic_jitter(camera) @ cam2world).astype(np.float32)
+        jittered_c2w = (cam2world @ self._extrinsic_jitter(camera)).astype(np.float32)
         out = np.einsum("ij,...j->...i", jittered_c2w[:3, :3], cam_pts) + jittered_c2w[:3, 3]
         out[~valid] = np.nan
         return out.astype(np.float32)
@@ -345,10 +345,10 @@ class Sim2RealPerturber:
         jitter = self._extrinsic_jitter(camera)
         if "extrinsic_cam2world" in new_cal:
             c2w = np.asarray(new_cal["extrinsic_cam2world"], dtype=np.float64)
-            new_cal["extrinsic_cam2world"] = (jitter @ c2w).tolist()
+            new_cal["extrinsic_cam2world"] = (c2w @ jitter).tolist()
         elif "camera_to_world" in new_cal:
             c2w = np.asarray(new_cal["camera_to_world"], dtype=np.float64)
-            new_cal["camera_to_world"] = (jitter @ c2w).tolist()
+            new_cal["camera_to_world"] = (c2w @ jitter).tolist()
         return z.astype(np.float32), new_cal
 
     def perturb_capture(
