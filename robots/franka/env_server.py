@@ -467,18 +467,31 @@ def _create_worker_class():
                 if rot_tolerance_rad is not None
                 else max(float(self.controller["rotate_tolerance_rad"]), 0.11)
             )
-            move_timeout = float(timeout_s) if timeout_s is not None else 6.5
-            raw = self._raw_rlinf_env()
-            if not getattr(raw.config, "is_dummy", False) and callable(
+            base_timeout = float(timeout_s) if timeout_s is not None else 6.5
+            try:
+                raw = self._raw_rlinf_env()
+                is_dummy = bool(getattr(raw.config, "is_dummy", True))
+            except Exception:
+                raw = None
+                is_dummy = True
+            if raw is not None and not is_dummy and callable(
                 getattr(raw, "_read_robot", None)
             ):
                 raw._franka_state = raw._read_robot()
             start = self._raw_tcp_pose().astype(np.float64)
             target_rot = Rotation.from_quat(target[3:7])
-            max_pos_step = float(self.action_scale[0])
-            max_rot_step = float(self.action_scale[1])
+            max_pos_step = min(float(self.action_scale[0]), 0.015)
+            max_rot_step = min(float(self.action_scale[1]), 0.055)
+            total_dist = float(np.linalg.norm(target[:3] - start[:3]))
+            total_angle = float((target_rot * Rotation.from_quat(start[3:7]).inv()).magnitude())
+            ref_steps = max(
+                1,
+                int(np.ceil(total_dist / max(max_pos_step, 1e-4))),
+                int(np.ceil(total_angle / max(max_rot_step, 1e-4))),
+            )
+            move_timeout = max(base_timeout, 0.12 * ref_steps + 3.0)
             deadline = time.time() + move_timeout
-            max_iterations = 80
+            max_iterations = max(80, ref_steps + 25)
             iterations = 0
             states: Any = None
             settle_history: list[tuple[float, float]] = []
@@ -512,7 +525,12 @@ def _create_worker_class():
                     .as_euler("xyz")
                     .astype(np.float32)
                 )
+                t_step = time.time()
                 states = self._step_delta(step_xyz, step_rpy, frame="base")
+                if not is_dummy:
+                    rem_dt = 0.08 - (time.time() - t_step)
+                    if rem_dt > 0.0:
+                        time.sleep(rem_dt)
                 iterations += 1
 
             final = self._raw_tcp_pose().astype(np.float64)
