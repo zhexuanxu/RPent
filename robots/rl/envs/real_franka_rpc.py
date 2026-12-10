@@ -619,6 +619,14 @@ class RPCRealDualFrankaBackend:
             return float(np.clip(float(pos_m) / max(max_w, 1e-4), 0.0, 1.0))
         return 1.0 if bool(arm_st.get("gripper_open", True)) else 0.0
 
+    def get_arm_joint_positions(self, arm: ArmSide) -> np.ndarray | None:
+        arm_st = self._arm_dict(arm)
+        q = arm_st.get("arm_joint_position")
+        if q is None:
+            return None
+        arr = np.asarray(q, dtype=np.float64).reshape(-1)
+        return arr if arr.size >= 7 else None
+
     def move_arm_pose(
         self,
         arm: ArmSide,
@@ -745,6 +753,9 @@ class RPCRealSingleArmOnDualBackend:
     def get_gripper_open(self) -> bool:
         return self.get_gripper_position() >= 0.5
 
+    def get_joint_positions(self) -> np.ndarray | None:
+        return self._dual.get_arm_joint_positions(self.active_arm)
+
     def get_wrench(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         arm_st = self._dual.get_arm_states().get(self.active_arm, {})
         f = arm_st.get("tcp_force")
@@ -864,6 +875,14 @@ class RPCRealSingleFrankaBackend:
 
     def get_gripper_open(self) -> bool:
         return self.get_gripper_position() >= 0.5
+
+    def get_joint_positions(self) -> np.ndarray | None:
+        raw = self._raw_base_state()
+        q = raw.get("arm_joint_position")
+        if q is None:
+            return None
+        arr = np.asarray(q, dtype=np.float64).reshape(-1)
+        return arr if arr.size >= 7 else None
 
     def get_wrench(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         raw = self._raw_base_state()

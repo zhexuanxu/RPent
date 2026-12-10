@@ -42,6 +42,7 @@ from robots.rl.envs.real_franka_common import (
     parse_relative_transform,
     pose_xyzw_to_matrix,
     resolve_eye_on_hand_parent_matrix,
+    resolve_parallel_jaw_orientation,
     tcp_to_o_t_ee_pose,
     wrench_exceeds_limit,
 )
@@ -341,7 +342,16 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
         req_xyz = start_xyz if xyz is None else np.asarray(xyz, dtype=np.float64)
         clipped_xyz, was_clipped = self.safety.clip_tcp_general(req_xyz)
         if orientation_rpy is not None:
-            target_rot_gen = Rotation.from_euler("xyz", orientation_rpy).as_matrix()
+            raw_target_rot_gen = Rotation.from_euler("xyz", orientation_rpy).as_matrix()
+            q7_rad: float | None = None
+            q_fn = getattr(self.env, "get_arm_joint_positions", None)
+            if callable(q_fn):
+                q_arr = q_fn(arm)
+                if q_arr is not None and len(q_arr) >= 7:
+                    q7_rad = float(q_arr[6])
+            target_rot_gen = resolve_parallel_jaw_orientation(
+                start_rot, raw_target_rot_gen, q7_rad=q7_rad
+            )
             self._commanded_rot_gen[arm] = target_rot_gen.copy()
         else:
             target_rot_gen = self._commanded_rot_gen[arm].copy()
