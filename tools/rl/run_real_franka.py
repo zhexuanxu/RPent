@@ -64,7 +64,7 @@ from robots.rl.protocol.conversation import (
 from robots.rl.sft.llm_client import detect_provider, split_inline_thinking
 from robots.rl.sft.rollout import _normalize_tool_calls_for_turn
 from robots.rl.toolkit import RLToolkit, openai_tool_schemas, render_prompts
-from rpent.utils.logging import get_logger
+from rpent.utils.logging import get_logger, init_output_dir
 
 logger = get_logger("real_franka_runner")
 
@@ -494,6 +494,7 @@ def run_real_episode(
     thinking_enabled = bool(inf.get("thinking", True))
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
+    init_output_dir(output_dir, file_log=(output_dir is not None))
 
     toolkit = build_toolkit_from_config(
         cfg,
