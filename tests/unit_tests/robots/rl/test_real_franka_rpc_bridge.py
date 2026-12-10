@@ -35,6 +35,7 @@ from robots.rl.envs.real_franka_common import (
     o_t_ee_to_tcp_pose,
     pose_xyzw_to_matrix,
     resolve_eye_on_hand_parent_matrix,
+    resolve_parallel_jaw_orientation,
     tcp_to_o_t_ee_pose,
 )
 from robots.rl.envs.real_franka_rpc import resolve_rl_franka_config
@@ -660,3 +661,36 @@ def test_oblique_tabletop_debiased_center_and_soft_impedance_pitch_hold(tmp_path
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_resolve_parallel_jaw_orientation_avoids_fr3_q7_hard_stop() -> None:
+    # Exact physical right-FR3 home pose: yaw=-94.2 deg with q7=+1.557 rad (+89.2 deg).
+    # Commanding yaw=+90 deg directly would twist q7 to ~+4.63 rad past FR3 +-2.8973 limit.
+    # Parallel-jaw 180-deg symmetry around +Z_tool MUST fold to yaw=-90 deg (q7 ~ +1.48 rad).
+    current_rot = Rotation.from_euler("xyz", [np.pi, 0.0, np.deg2rad(-94.2)]).as_matrix()
+    target_rot = Rotation.from_euler("xyz", [np.pi, 0.0, np.pi / 2.0]).as_matrix()
+
+    resolved = resolve_parallel_jaw_orientation(
+        current_rot, target_rot, q7_rad=1.557
+    )
+    rot_err_rad = float(np.linalg.norm(Rotation.from_matrix(current_rot.T @ resolved).as_rotvec()))
+    assert rot_err_rad < np.deg2rad(10.0)
+    # Approach axis (+Z_tool) unchanged; jaw closing axis (+X_tool) flipped 180 deg.
+    np.testing.assert_allclose(resolved[:, 2], target_rot[:, 2], atol=1e-6)
+    np.testing.assert_allclose(resolved[:, 0], -target_rot[:, 0], atol=1e-6)
+
+    # Without q7 feedback, shortest rotational path also selects the 4.2-deg fold.
+    resolved_no_q7 = resolve_parallel_jaw_orientation(
+        current_rot, target_rot, q7_rad=None
+    )
+    np.testing.assert_allclose(resolved_no_q7, resolved, atol=1e-6)
+
+    # Near negative q7 limit (-2.4 rad): commanding a -1.0 rad twist would hit -3.4 rad,
+    # so solver MUST fold +180 deg to stay inside [-2.8973, +2.8973].
+    cur_neg = Rotation.from_euler("xyz", [np.pi, 0.0, 0.0]).as_matrix()
+    # +yaw_world decreases q7 (rv_tool[2] < 0 when +Z_tool points down).
+    tgt_neg = Rotation.from_euler("xyz", [np.pi, 0.0, 1.0]).as_matrix()
+    resolved_neg = resolve_parallel_jaw_orientation(cur_neg, tgt_neg, q7_rad=-2.4)
+    delta_rv = Rotation.from_matrix(cur_neg.T @ resolved_neg).as_rotvec()
+    pred_q7 = -2.4 + float(delta_rv[2])
+    assert abs(pred_q7) < 2.75
