@@ -31,7 +31,7 @@ robotiq:
   # Set to "identity" only if libfranka O_T_EE reports raw flange panda_link8.
   f_t_ee_preset: "franka_default"
   # Jaw closing axis in panda_link8 frame ([1, 0, 0] or [0, 1, 0] depending on mount).
-  closing_axis_in_flange: [0.0, 1.0, 0.0]
+  closing_axis_in_flange: [1.0, 0.0, 0.0]
   approach_axis_in_flange: [0.0, 0.0, 1.0]
   # Four-bar linkage dynamic inner-pad midpoint in panda_link8 frame (metres).
   pad_offset_open_m: [0.0, 0.0, 0.145]
