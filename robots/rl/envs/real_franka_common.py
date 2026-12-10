@@ -170,7 +170,7 @@ class SafetyConfig:
     max_step_m: float = 0.03
     max_step_rad: float = 0.12
     position_tolerance_m: float = 0.012
-    rotation_tolerance_rad: float = 0.11
+    rotation_tolerance_rad: float = 0.15
     max_force_n: float = 25.0
     max_torque_nm: float = 5.0
     max_motion_steps: int = 80
