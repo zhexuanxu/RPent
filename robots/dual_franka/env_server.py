@@ -938,31 +938,94 @@ def _create_worker_class():
                 "robot_state": self.get_robot_state(),
             }
 
-        def move_pose(self, arm: str, target_pose_xyzw: Any) -> dict[str, Any]:
-            """Move one arm's O_T_EE to target [x,y,z,qx,qy,qz,qw] expressed in right_base."""
+        def move_pose(
+            self,
+            arm: str,
+            target_pose_xyzw: Any,
+            *,
+            pos_tolerance_m: float | None = None,
+            rot_tolerance_rad: float | None = None,
+            timeout_s: float | None = None,
+        ) -> dict[str, Any]:
+            """Move one arm's O_T_EE to target [x,y,z,qx,qy,qz,qw] in right_base via simultaneous 10Hz Slerp + stagnation exit."""
             arm_idx = self._arm_index(arm)
             arm_name = ["left", "right"][arm_idx]
             target_world = np.asarray(target_pose_xyzw, dtype=np.float32).reshape(7)
+            pos_tol = (
+                float(pos_tolerance_m)
+                if pos_tolerance_m is not None
+                else max(float(self.controller["move_tolerance_m"]), 0.011)
+            )
+            rot_tol = (
+                float(rot_tolerance_rad)
+                if rot_tolerance_rad is not None
+                else max(float(self.controller["rotate_tolerance_rad"]), 0.11)
+            )
+            move_timeout = float(timeout_s) if timeout_s is not None else 6.5
+            max_step_m = max(float(self.controller["move_max_step_m"]), 0.025)
+            max_step_rad = max(float(self.controller["rotate_max_step_rad"]), 0.14)
+
             self._refresh_robot_state()
-            left, right = self._arm_poses()
-            start_local = left if arm_idx == 0 else right
+            hold_left, hold_right = self._arm_poses()
+            start_local = hold_left if arm_idx == 0 else hold_right
             start_world = self._pose_to_world(arm_name, start_local)
             start_rot = Rotation.from_quat(start_world[3:])
             target_rot = Rotation.from_quat(target_world[3:])
-            rot_angle = float((target_rot * start_rot.inv()).magnitude())
-            steps_used = 0
-            if rot_angle > self.controller["rotate_tolerance_rad"]:
-                delta_rpy = (target_rot * start_rot.inv()).as_euler("xyz")
-                r_res = self.rotate_delta(arm_name, delta_rpy)
-                steps_used += int(r_res.get("steps_used", 0))
-            self._refresh_robot_state()
-            left, right = self._arm_poses()
-            after_rot_local = left if arm_idx == 0 else right
-            after_rot_world = self._pose_to_world(arm_name, after_rot_local)
-            delta_xyz = target_world[:3] - after_rot_world[:3]
-            if float(np.linalg.norm(delta_xyz)) > self.controller["move_tolerance_m"]:
-                m_res = self.move_delta(arm_name, delta_xyz)
-                steps_used += int(m_res.get("steps_used", 0))
+            total_dist = float(np.linalg.norm(target_world[:3] - start_world[:3]))
+            total_angle = float((target_rot * start_rot.inv()).magnitude())
+            ref_steps = max(
+                1,
+                int(np.ceil(total_dist / max_step_m)),
+                int(np.ceil(total_angle / max_step_rad)),
+            )
+            slerp = (
+                Slerp([0.0, 1.0], Rotation.concatenate([start_rot, target_rot]))
+                if total_angle > 1e-5
+                else None
+            )
+            deadline = time.time() + move_timeout
+            max_iterations = ref_steps + 25
+            iterations = 0
+            settle_history: list[tuple[float, float]] = []
+
+            while iterations < max_iterations and time.time() < deadline:
+                left, right = self._arm_poses()
+                cur_local = left if arm_idx == 0 else right
+                cur_world = self._pose_to_world(arm_name, cur_local)
+                pos_err = float(np.linalg.norm(target_world[:3] - cur_world[:3]))
+                rot_err = float(
+                    (target_rot * Rotation.from_quat(cur_world[3:]).inv()).magnitude()
+                )
+                if pos_err <= pos_tol and rot_err <= rot_tol:
+                    break
+                if iterations >= ref_steps:
+                    settle_history.append((pos_err, rot_err))
+                    if len(settle_history) >= 8:
+                        prev_pos, prev_rot = settle_history[-8]
+                        if (prev_pos - pos_err) < 0.0015 and (
+                            prev_rot - rot_err
+                        ) < 0.008:
+                            break
+                alpha = min(1.0, float(iterations + 1) / float(ref_steps))
+                next_world = start_world.copy()
+                next_world[:3] = start_world[:3] + alpha * (
+                    target_world[:3] - start_world[:3]
+                )
+                next_world[3:] = (
+                    target_rot.as_quat()
+                    if (slerp is None or alpha >= 1.0)
+                    else slerp(alpha).as_quat()
+                )
+                next_local = self._pose_from_world(arm_name, next_world)
+                action = self._hold_action(hold_left, hold_right)
+                base = arm_idx * self.per_arm_dim
+                action[base : base + 3] = next_local[:3]
+                action[base + 3 : base + 9] = _matrix_to_rot6d(
+                    Rotation.from_quat(next_local[3:]).as_matrix()
+                )
+                self.env.step(action[None, :], auto_reset=False)
+                iterations += 1
+
             self._refresh_robot_state()
             left, right = self._arm_poses()
             final_local = left if arm_idx == 0 else right
@@ -972,10 +1035,7 @@ def _create_worker_class():
                 (target_rot * Rotation.from_quat(final_world[3:]).inv()).magnitude()
             )
             return {
-                "ok": (
-                    pos_err <= self.controller["move_tolerance_m"]
-                    and rot_err <= self.controller["rotate_tolerance_rad"]
-                ),
+                "ok": pos_err <= pos_tol and rot_err <= rot_tol,
                 "arm": arm_name,
                 "coordinate_frame": "right_base",
                 "start_tcp_pose": start_world.tolist(),
@@ -983,7 +1043,7 @@ def _create_worker_class():
                 "target_tcp_pose": target_world.tolist(),
                 "final_error_m": pos_err,
                 "final_error_rad": rot_err,
-                "steps_used": steps_used,
+                "steps_used": iterations,
                 "robot_state": self.get_robot_state(),
             }
 

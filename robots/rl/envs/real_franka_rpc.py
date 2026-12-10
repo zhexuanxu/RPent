@@ -212,9 +212,9 @@ def convert_rig_yaml_to_rl_config(
                 "workspace_min_m": [0.18, -0.68, float(table_height_m) + 0.008],
                 "workspace_max_m": [0.82, 0.68, 0.58],
                 "max_step_m": 0.025,
-                "max_step_rad": 0.12,
-                "position_tolerance_m": 0.006,
-                "rotation_tolerance_rad": 0.04,
+                "max_step_rad": 0.14,
+                "position_tolerance_m": 0.012,
+                "rotation_tolerance_rad": 0.11,
                 "opening_tolerance": 0.06,
                 "max_motion_steps": 80,
                 "max_force_n": 35.0,
@@ -296,9 +296,9 @@ def convert_rig_yaml_to_rl_config(
             "workspace_min_m": [0.18, -0.55, table_in_active + 0.008],
             "workspace_max_m": [0.82, 0.55, 0.58],
             "max_step_m": 0.025,
-            "max_step_rad": 0.12,
-            "position_tolerance_m": 0.006,
-            "rotation_tolerance_rad": 0.04,
+            "max_step_rad": 0.14,
+            "position_tolerance_m": 0.012,
+            "rotation_tolerance_rad": 0.11,
             "opening_tolerance": 0.06,
             "max_motion_steps": 80,
             "max_force_n": 35.0,
@@ -619,10 +619,24 @@ class RPCRealDualFrankaBackend:
             return float(np.clip(float(pos_m) / max(max_w, 1e-4), 0.0, 1.0))
         return 1.0 if bool(arm_st.get("gripper_open", True)) else 0.0
 
-    def move_arm_pose(self, arm: ArmSide, pose_xyzw_right_base: np.ndarray) -> None:
+    def move_arm_pose(
+        self,
+        arm: ArmSide,
+        pose_xyzw_right_base: np.ndarray,
+        *,
+        pos_tolerance_m: float | None = None,
+        rot_tolerance_rad: float | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
         target = np.asarray(pose_xyzw_right_base, dtype=np.float64).reshape(7)
         if self._supports_move_pose:
-            res = self.client.move_pose(arm, target.astype(np.float32))
+            res = self.client.move_pose(
+                arm,
+                target.astype(np.float32),
+                pos_tolerance_m=pos_tolerance_m,
+                rot_tolerance_rad=rot_tolerance_rad,
+                timeout_s=timeout_s,
+            )
             self.invalidate_cache()
             if isinstance(res.get("robot_state"), dict):
                 self._cached_state = res["robot_state"]
@@ -740,11 +754,22 @@ class RPCRealSingleArmOnDualBackend:
             None if t is None else np.asarray(t, dtype=np.float64),
         )
 
-    def move_to_pose(self, pose_xyzw_in_active_base: np.ndarray) -> None:
+    def move_to_pose(
+        self,
+        pose_xyzw_in_active_base: np.ndarray,
+        *,
+        pos_tolerance_m: float | None = None,
+        rot_tolerance_rad: float | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
         local_mat = pose_xyzw_to_matrix(pose_xyzw_in_active_base)
         right_base_mat = self.right_base_from_base @ local_mat
         self._dual.move_arm_pose(
-            self.active_arm, matrix_to_pose_xyzw(right_base_mat).astype(np.float32)
+            self.active_arm,
+            matrix_to_pose_xyzw(right_base_mat).astype(np.float32),
+            pos_tolerance_m=pos_tolerance_m,
+            rot_tolerance_rad=rot_tolerance_rad,
+            timeout_s=timeout_s,
         )
 
     def set_gripper(self, *, open: bool) -> None:
@@ -849,10 +874,22 @@ class RPCRealSingleFrankaBackend:
             None if t is None else np.asarray(t, dtype=np.float64),
         )
 
-    def move_to_pose(self, pose_xyzw: np.ndarray) -> None:
+    def move_to_pose(
+        self,
+        pose_xyzw: np.ndarray,
+        *,
+        pos_tolerance_m: float | None = None,
+        rot_tolerance_rad: float | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
         target = np.asarray(pose_xyzw, dtype=np.float64).reshape(7)
         if self._supports_move_pose:
-            res = self.client.move_pose(target.astype(np.float32))
+            res = self.client.move_pose(
+                target.astype(np.float32),
+                pos_tolerance_m=pos_tolerance_m,
+                rot_tolerance_rad=rot_tolerance_rad,
+                timeout_s=timeout_s,
+            )
             self.invalidate_cache()
             if isinstance(res.get("robot_state"), dict):
                 self._cached_state = res["robot_state"]

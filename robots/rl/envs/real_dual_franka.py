@@ -34,6 +34,7 @@ from robots.rl.envs.real_franka_common import (
     RobotiqGeometryConfig,
     SafetyConfig,
     compute_dual_franka_coordinates,
+    debiased_tabletop_object_center,
     load_easy_handeye_entry,
     matrix_to_pose_xyzw,
     normalize_realsense_depth_m,
@@ -110,6 +111,11 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             self.t_right_from_left,
             table_height_in_right_base_m=table_height_in_right_base_m,
         )
+        self._table_z_general_m = float(
+            self.coordinates.points(
+                np.array([0.0, 0.0, float(table_height_in_right_base_m)])
+            )[2]
+        )
         self.tool_rotation = self.robotiq.tool_rotation()
         self._camera_raw_keys = {
             "overview": "d455",
@@ -142,6 +148,10 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
         self._opening_targets: dict[ArmSide, float] = {
             "left": self._read_opening("left"),
             "right": self._read_opening("right"),
+        }
+        self._commanded_rot_gen: dict[ArmSide, np.ndarray] = {
+            "left": self._measure_arm("left")[1].copy(),
+            "right": self._measure_arm("right")[1].copy(),
         }
         self._save_artifact(
             "coordinates.json",
@@ -262,8 +272,22 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             }
         return state
 
+    def _surface_sample(
+        self, samples: np.ndarray, z_range_m: list[float] | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        points, center = super()._surface_sample(samples, z_range_m)
+        if center is not None and len(points) >= 20:
+            center = debiased_tabletop_object_center(
+                points, table_z_m=self._table_z_general_m
+            )
+        return points, center
+
     def _send_arm_o_t_ee_in_right_base(
-        self, arm: ArmSide, o_t_ee_right_base: np.ndarray
+        self,
+        arm: ArmSide,
+        o_t_ee_right_base: np.ndarray,
+        *,
+        use_rpc_tolerances: bool = False,
     ) -> None:
         cmd_local = (
             self.t_left_from_right @ o_t_ee_right_base
@@ -272,8 +296,25 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             else o_t_ee_right_base
         )
         pose_xyzw = matrix_to_pose_xyzw(cmd_local).astype(np.float32)
-        if callable(getattr(self.env, "move_arm_pose", None)):
-            self.env.move_arm_pose(arm, pose_xyzw)
+        move_fn = getattr(self.env, "move_arm_pose", None)
+        if callable(move_fn):
+            if use_rpc_tolerances:
+                try:
+                    sig = inspect.signature(move_fn)
+                    if "pos_tolerance_m" in sig.parameters:
+                        move_fn(
+                            arm,
+                            pose_xyzw,
+                            pos_tolerance_m=self.safety.position_tolerance_m,
+                            rot_tolerance_rad=self.safety.rotation_tolerance_rad,
+                            timeout_s=6.5,
+                        )
+                    else:
+                        move_fn(arm, pose_xyzw)
+                except (TypeError, ValueError):
+                    move_fn(arm, pose_xyzw)
+            else:
+                move_fn(arm, pose_xyzw)
         elif callable(getattr(self.env, "send_arm_action", None)):
             self.env.send_arm_action(arm, {"tcp_pose": pose_xyzw})
         else:
@@ -299,11 +340,11 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
         start_xyz, start_rot, _ = self._measure_arm(arm)
         req_xyz = start_xyz if xyz is None else np.asarray(xyz, dtype=np.float64)
         clipped_xyz, was_clipped = self.safety.clip_tcp_general(req_xyz)
-        target_rot_gen = (
-            start_rot
-            if orientation_rpy is None
-            else Rotation.from_euler("xyz", orientation_rpy).as_matrix()
-        )
+        if orientation_rpy is not None:
+            target_rot_gen = Rotation.from_euler("xyz", orientation_rpy).as_matrix()
+            self._commanded_rot_gen[arm] = target_rot_gen.copy()
+        else:
+            target_rot_gen = self._commanded_rot_gen[arm].copy()
         disp = float(np.linalg.norm(clipped_xyz - start_xyz))
         if self._confirm_move_fn is not None:
             if not self._confirm_move_fn(
@@ -327,61 +368,96 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
         rot_err = 0.0
 
         use_rpc_chunks = bool(getattr(self.env, "rpc_smooth_chunks", False))
-        step_cap_m = (
-            max(self.safety.max_step_m, 0.12)
-            if use_rpc_chunks
-            else self.safety.max_step_m
-        )
-        step_cap_rad = (
-            max(self.safety.max_step_rad, 0.60)
-            if use_rpc_chunks
-            else self.safety.max_step_rad
-        )
-        max_iters = 16 if use_rpc_chunks else self.safety.max_motion_steps
-
-        for step_i in range(max_iters):
+        if use_rpc_chunks:
             self._check_cancelled()
             if self.ended:
                 reason = self._ended_reason()
-                break
-            o_t_ee = self._read_o_t_ee_in_right_base(arm)
-            opening = self._read_opening(arm)
-            cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
-            dp = target_world_xyz - cur_tcp
-            rotvec = Rotation.from_matrix(target_world_tool @ cur_tool.T).as_rotvec()
-            pos_err = float(np.linalg.norm(dp))
-            rot_err = float(np.linalg.norm(rotvec))
-            if (
-                pos_err <= self.safety.position_tolerance_m
-                and rot_err <= self.safety.rotation_tolerance_rad
-            ):
-                break
-            force, torque = self._read_wrench(arm)
-            if step_i > 0 and wrench_exceeds_limit(force, torque, self.safety):
-                reason = "blocked"
-                break
-            next_tcp = cur_tcp + _clip_norm(dp, step_cap_m)
-            next_tool = (
-                Rotation.from_rotvec(_clip_norm(rotvec, step_cap_rad)).as_matrix()
-                @ cur_tool
-            )
-            cmd_o_t_ee = tcp_to_o_t_ee_pose(
-                next_tcp, next_tool, opening, self.robotiq
-            )
-            self._send_arm_o_t_ee_in_right_base(arm, cmd_o_t_ee)
+            else:
+                o_t_ee = self._read_o_t_ee_in_right_base(arm)
+                opening = self._read_opening(arm)
+                cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
+                pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
+                rot_err = float(
+                    Rotation.from_matrix(target_world_tool @ cur_tool.T).magnitude()
+                )
+                if (
+                    pos_err > self.safety.position_tolerance_m
+                    or rot_err > self.safety.rotation_tolerance_rad
+                ):
+                    cmd_o_t_ee = tcp_to_o_t_ee_pose(
+                        target_world_xyz, target_world_tool, opening, self.robotiq
+                    )
+                    self._send_arm_o_t_ee_in_right_base(
+                        arm, cmd_o_t_ee, use_rpc_tolerances=True
+                    )
+                    o_t_ee = self._read_o_t_ee_in_right_base(arm)
+                    opening = self._read_opening(arm)
+                    cur_tcp, cur_tool = o_t_ee_to_tcp_pose(
+                        o_t_ee, opening, self.robotiq
+                    )
+                    pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
+                    rot_err = float(
+                        Rotation.from_matrix(
+                            target_world_tool @ cur_tool.T
+                        ).magnitude()
+                    )
+                    force, torque = self._read_wrench(arm)
+                    if wrench_exceeds_limit(force, torque, self.safety):
+                        reason = "blocked"
+                    elif (
+                        pos_err > self.safety.position_tolerance_m
+                        or rot_err > self.safety.rotation_tolerance_rad
+                    ):
+                        reason = "max_steps"
         else:
-            o_t_ee = self._read_o_t_ee_in_right_base(arm)
-            opening = self._read_opening(arm)
-            cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
-            pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
-            rot_err = float(
-                Rotation.from_matrix(target_world_tool @ cur_tool.T).magnitude()
-            )
-            if (
-                pos_err > self.safety.position_tolerance_m
-                or rot_err > self.safety.rotation_tolerance_rad
-            ):
-                reason = "max_steps"
+            step_cap_m = self.safety.max_step_m
+            step_cap_rad = self.safety.max_step_rad
+            max_iters = self.safety.max_motion_steps
+            for step_i in range(max_iters):
+                self._check_cancelled()
+                if self.ended:
+                    reason = self._ended_reason()
+                    break
+                o_t_ee = self._read_o_t_ee_in_right_base(arm)
+                opening = self._read_opening(arm)
+                cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
+                dp = target_world_xyz - cur_tcp
+                rotvec = Rotation.from_matrix(
+                    target_world_tool @ cur_tool.T
+                ).as_rotvec()
+                pos_err = float(np.linalg.norm(dp))
+                rot_err = float(np.linalg.norm(rotvec))
+                if (
+                    pos_err <= self.safety.position_tolerance_m
+                    and rot_err <= self.safety.rotation_tolerance_rad
+                ):
+                    break
+                force, torque = self._read_wrench(arm)
+                if step_i > 0 and wrench_exceeds_limit(force, torque, self.safety):
+                    reason = "blocked"
+                    break
+                next_tcp = cur_tcp + _clip_norm(dp, step_cap_m)
+                next_tool = (
+                    Rotation.from_rotvec(_clip_norm(rotvec, step_cap_rad)).as_matrix()
+                    @ cur_tool
+                )
+                cmd_o_t_ee = tcp_to_o_t_ee_pose(
+                    next_tcp, next_tool, opening, self.robotiq
+                )
+                self._send_arm_o_t_ee_in_right_base(arm, cmd_o_t_ee)
+            else:
+                o_t_ee = self._read_o_t_ee_in_right_base(arm)
+                opening = self._read_opening(arm)
+                cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
+                pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
+                rot_err = float(
+                    Rotation.from_matrix(target_world_tool @ cur_tool.T).magnitude()
+                )
+                if (
+                    pos_err > self.safety.position_tolerance_m
+                    or rot_err > self.safety.rotation_tolerance_rad
+                ):
+                    reason = "max_steps"
 
         if reason is None and was_clipped:
             reason = "workspace_limit"
