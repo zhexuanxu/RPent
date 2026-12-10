@@ -191,7 +191,9 @@ def test_robotwin_and_robodojo_and_maniskill_static_contracts():
 
 
 def test_sim2real_perturber_determinism_wrist_cutoff_and_mad_filter():
-    cfg = Sim2RealPerturbationConfig.stage3_default()
+    from dataclasses import replace
+
+    cfg = replace(Sim2RealPerturbationConfig.stage3_default(), perturb_prob=1.0)
     p1 = Sim2RealPerturber(cfg, episode_seed=42)
     p2 = Sim2RealPerturber(cfg, episode_seed=42)
 
@@ -206,6 +208,7 @@ def test_sim2real_perturber_determinism_wrist_cutoff_and_mad_filter():
 
     rgb_a, world_a, _ = p1.perturb_capture("wrist_cam", rgb, world, cal, step_idx=0)
     rgb_b, world_b, _ = p2.perturb_capture("wrist_cam", rgb, world, cal, step_idx=0)
+    np.testing.assert_array_equal(rgb_a, rgb)
     np.testing.assert_array_equal(rgb_a, rgb_b)
     np.testing.assert_array_equal(np.isnan(world_a), np.isnan(world_b))
     finite = np.isfinite(world_a)
@@ -215,22 +218,26 @@ def test_sim2real_perturber_determinism_wrist_cutoff_and_mad_filter():
     assert is_wrist_camera("wrist_cam")
     assert not is_wrist_camera("third_person")
     assert np.all(np.isnan(world_a[:32, :, :]))
-    assert np.isfinite(world_a[32:, :, 2]).mean() > 0.70
+    assert np.isfinite(world_a[32:, :, 2]).mean() > 0.99
 
     # Overview camera does NOT apply wrist 12 cm cutoff
     _, world_ext, _ = p1.perturb_capture("third_person", rgb, world, cal, step_idx=0)
-    assert np.isfinite(world_ext[:32, :, 2]).mean() > 0.70
+    assert np.isfinite(world_ext[:32, :, 2]).mean() > 0.99
 
-    # Extrinsics jitter stays constant within episode, differs across episodes
+    # World 3D bias stays constant within episode/across steps, differs across episodes
     p3 = Sim2RealPerturber(cfg, episode_seed=99)
     np.testing.assert_allclose(
-        p1._extrinsic_jitter("third_person"),
-        p2._extrinsic_jitter("third_person"),
+        p1._world_bias_m("third_person"),
+        p2._world_bias_m("third_person"),
     )
     assert not np.allclose(
-        p1._extrinsic_jitter("third_person"),
-        p3._extrinsic_jitter("third_person"),
+        p1._world_bias_m("third_person"),
+        p3._world_bias_m("third_person"),
     )
+    _, world_ext_step2, _ = p1.perturb_capture(
+        "third_person", rgb, world, cal, step_idx=2
+    )
+    np.testing.assert_allclose(world_ext_step2, world_ext, atol=1e-6)
 
     # Robust MAD point filter strips flying-pixel spikes while preserving clean cluster
     clean = np.random.default_rng(0).normal(
@@ -249,6 +256,104 @@ def test_sim2real_perturber_determinism_wrist_cutoff_and_mad_filter():
     tiny_mask = np.zeros((10, 10), dtype=bool)
     tiny_mask[4:6, 4:6] = True
     assert np.array_equal(erode_mask(tiny_mask, pixels=1), tiny_mask)
+
+
+def test_stage3_sim2real_clean_mix_asymmetric_bias_and_no_wrist_halving():
+    cfg = Sim2RealPerturbationConfig.stage3_default()
+    assert cfg.enabled is True
+    assert cfg.perturb_prob == pytest.approx(0.50)
+    assert cfg.photometric_jitter == 0.0
+    assert cfg.rgb_noise_std == 0.0
+    assert cfg.blur_prob == 0.0
+    assert cfg.jpeg_quality_max == 0
+    assert cfg.depth_noise_a_m == 0.0
+    assert cfg.depth_noise_b_m == 0.0
+    assert cfg.edge_dropout_prob == 0.0
+    assert cfg.specular_hole_ratio == 0.0
+    assert cfg.tcp_residual_m == 0.0
+    assert cfg.gripper_contact_delay_prob == 0.0
+    assert cfg.wrist_min_depth_m == pytest.approx(0.12)
+
+    # 1) Group/episode-level 50/50 clean-vs-perturbed split across 200 seeds.
+    perturbed_seeds = []
+    clean_seeds = []
+    for seed in range(200):
+        p = Sim2RealPerturber(cfg, episode_seed=seed)
+        if p.episode_perturbed:
+            perturbed_seeds.append(seed)
+        else:
+            clean_seeds.append(seed)
+    frac = len(perturbed_seeds) / 200.0
+    assert 0.38 <= frac <= 0.62
+    assert clean_seeds and perturbed_seeds
+
+    rgb = np.full((16, 16, 3), 123, dtype=np.uint8)
+    depth = np.full((16, 16), 0.50, dtype=np.float32)
+    depth[:4, :4] = 0.08  # <12 cm near-field
+    cal = {"extrinsic_cam2world": np.eye(4).tolist()}
+
+    # 2) Clean group MUST stay 100% untouched (including wrist <12 cm depth!).
+    p_clean = Sim2RealPerturber(cfg, episode_seed=clean_seeds[0])
+    rgb_c, depth_c, cal_c = p_clean.perturb_capture("wrist", rgb, depth, cal, step_idx=0)
+    np.testing.assert_array_equal(rgb_c, rgb)
+    np.testing.assert_array_equal(depth_c, depth)
+    assert cal_c == cal
+
+    # 3) Perturbed groups: asymmetric ext vs wrist bounds, RGB untouched, no-wrist halved.
+    for seed in perturbed_seeds[:25]:
+        p_wrist = Sim2RealPerturber(cfg, episode_seed=seed, has_wrist_camera=True)
+        rgb_e, depth_e, cal_e = p_wrist.perturb_capture(
+            "third_person", rgb, depth, cal, step_idx=0
+        )
+        np.testing.assert_array_equal(rgb_e, rgb)
+        np.testing.assert_array_equal(depth_e, depth)
+        ext_delta = np.asarray(cal_e["extrinsic_cam2world"], dtype=np.float64)[:3, 3]
+        ext_xy = float(np.hypot(ext_delta[0], ext_delta[1]))
+        assert 0.008 - 1e-9 <= ext_xy <= 0.020 + 1e-9
+        assert abs(float(ext_delta[2])) <= 0.010 + 1e-9
+
+        rgb_w, depth_w, cal_w = p_wrist.perturb_capture(
+            "wrist", rgb, depth, cal, step_idx=0
+        )
+        np.testing.assert_array_equal(rgb_w, rgb)
+        assert np.all(np.isnan(depth_w[:4, :4]))
+        assert np.all(np.isfinite(depth_w[4:, :]))
+        wrist_delta = np.asarray(cal_w["extrinsic_cam2world"], dtype=np.float64)[:3, 3]
+        wrist_xy = float(np.hypot(wrist_delta[0], wrist_delta[1]))
+        assert 0.002 - 1e-9 <= wrist_xy <= 0.008 + 1e-9
+        assert abs(float(wrist_delta[2])) <= 0.005 + 1e-9
+
+        # External-only episode (no wrist camera): external bias halved.
+        _, _, cal_nowrist = p_wrist.perturb_capture(
+            "base_camera", rgb, depth, cal, step_idx=0, has_wrist_camera=False
+        )
+        nw_delta = np.asarray(cal_nowrist["extrinsic_cam2world"], dtype=np.float64)[:3, 3]
+        nw_xy = float(np.hypot(nw_delta[0], nw_delta[1]))
+        assert 0.004 - 1e-9 <= nw_xy <= 0.010 + 1e-9
+        assert abs(float(nw_delta[2])) <= 0.005 + 1e-9
+
+
+def test_worker_sim2real_seed_includes_robouniverse_case_and_group_fairness():
+    from robots.rl.pool.worker import _sim2real_seed_for_request
+
+    task_a = {"task_name": "franka:pick", "case": "case_0001"}
+    task_b = {"task_name": "franka:pick", "case": "case_0002"}
+    # Identical GRPO group rollouts get identical seed (fair group advantage).
+    assert _sim2real_seed_for_request("robouniverse", task_a) == _sim2real_seed_for_request(
+        "robouniverse", dict(task_a)
+    )
+    # Distinct RoboUniverse cases in the same skill family MUST get distinct seeds.
+    assert _sim2real_seed_for_request("robouniverse", task_a) != _sim2real_seed_for_request(
+        "robouniverse", task_b
+    )
+    # Optional per-epoch group seed refreshes bias while keeping group fairness.
+    s_ep1 = _sim2real_seed_for_request(
+        "robouniverse", task_a, {"sim2real_group_seed": 1}
+    )
+    s_ep2 = _sim2real_seed_for_request(
+        "robouniverse", task_a, {"sim2real_group_seed": 2}
+    )
+    assert s_ep1 != s_ep2
 
 
 def test_toolkit_sim2real_tcp_residual_and_gripper_delay_hooks(monkeypatch):

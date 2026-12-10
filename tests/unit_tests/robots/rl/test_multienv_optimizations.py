@@ -96,7 +96,9 @@ def test_camera_capture_2d_depth_sampling_and_rgb_eviction():
 
 
 def test_sim2real_2d_depth_fast_path_folds_extrinsic_jitter():
-    cfg = Sim2RealPerturbationConfig.stage3_default()
+    from dataclasses import replace
+
+    cfg = replace(Sim2RealPerturbationConfig.stage3_default(), perturb_prob=1.0)
     perturber = Sim2RealPerturber(cfg, episode_seed=42)
     rgb = np.full((32, 32, 3), 100, dtype=np.uint8)
     depth = np.full((32, 32), 0.6, dtype=np.float32)
@@ -108,7 +110,7 @@ def test_sim2real_2d_depth_fast_path_folds_extrinsic_jitter():
     rgb2, depth2, cal2 = perturber.perturb_capture(
         "wrist", rgb, depth, cal, step_idx=0
     )
-    assert rgb2.shape == rgb.shape
+    np.testing.assert_array_equal(rgb2, rgb)
     assert depth2.ndim == 2 and depth2.dtype == np.float32
     assert np.isnan(depth2[0:4, 0:4]).all()
     assert cal2["extrinsic_cam2world"] != cal["extrinsic_cam2world"]

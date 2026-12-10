@@ -273,7 +273,14 @@ def test_robopaint_disables_sim2real_under_stage3_env_var(
 
 
 def test_sim2real_extrinsic_jitter_is_world_origin_invariant() -> None:
-    cfg = Sim2RealPerturbationConfig.stage3_default()
+    from dataclasses import replace
+
+    cfg = replace(
+        Sim2RealPerturbationConfig.stage3_default(),
+        perturb_prob=1.0,
+        ext_trans_jitter_m=0.006,
+        ext_rot_jitter_deg=1.0,
+    )
     p1 = Sim2RealPerturber(cfg, episode_seed=123)
     p2 = Sim2RealPerturber(cfg, episode_seed=123)
 
@@ -302,12 +309,10 @@ def test_sim2real_extrinsic_jitter_is_world_origin_invariant() -> None:
     delta_2 = (j_c2w_2 @ p_cam)[:3] - (c2w_2 @ p_cam)[:3]
     np.testing.assert_allclose(delta_1, delta_2, atol=1e-12)
     cam_disp = np.linalg.norm(j_c2w_2[:3, 3] - c2w_2[:3, 3])
-    assert cam_disp < 0.03
+    assert cam_disp < 0.04
 
     # Also verify 3D point-cloud fallback path (_perturb_world) right-multiplies c2w @ jitter
-    # and stays world-origin translation invariant.
-    from dataclasses import replace
-
+    # + world bias and stays world-origin translation invariant.
     cfg_no_drop = replace(cfg, edge_dropout_prob=0.0, specular_hole_ratio=0.0)
     pw1 = Sim2RealPerturber(cfg_no_drop, episode_seed=777)
     pw2 = Sim2RealPerturber(cfg_no_drop, episode_seed=777)

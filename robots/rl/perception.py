@@ -33,6 +33,7 @@ from robots.rl.sim2real import (
     Sim2RealPerturber,
     erode_mask,
     filter_robust_points,
+    is_wrist_camera,
 )
 from rpent.tools import ToolResult, tool
 
@@ -260,7 +261,11 @@ class RecordedPerception:
                 init_seed = int(last_info["init_state_id"])
             except (TypeError, ValueError):
                 init_seed = 0
-        self._perturber = Sim2RealPerturber(self._sim2real_cfg, episode_seed=init_seed)
+        self._perturber = Sim2RealPerturber(
+            self._sim2real_cfg,
+            episode_seed=init_seed,
+            has_wrist_camera=self._episode_has_wrist_camera(),
+        )
         self.env_steps = 0
         self._success = False
         self.infrastructure_error: dict[str, Any] | None = None
@@ -271,6 +276,10 @@ class RecordedPerception:
         self._mask_ids = itertools.count(1)
         self._sam_calls = itertools.count(1)
         self._state_lock = threading.RLock()
+
+    def _episode_has_wrist_camera(self) -> bool:
+        cams = tuple(getattr(self, "cameras", ()) or ())
+        return any(is_wrist_camera(str(c)) for c in cams) if cams else True
 
     def configure_sim2real(
         self,
@@ -291,7 +300,11 @@ class RecordedPerception:
             if episode_seed is not None
             else getattr(self._perturber, "_episode_seed", 0)
         )
-        self._perturber = Sim2RealPerturber(self._sim2real_cfg, episode_seed=seed)
+        self._perturber = Sim2RealPerturber(
+            self._sim2real_cfg,
+            episode_seed=seed,
+            has_wrist_camera=self._episode_has_wrist_camera(),
+        )
 
     @property
     def latest_step(self) -> int:
@@ -392,7 +405,12 @@ class RecordedPerception:
         perturber = getattr(self, "_perturber", None)
         if perturber is not None and perturber.config.enabled:
             raw_rgb, world_or_depth, calibration = perturber.perturb_capture(
-                camera, raw_rgb, world_or_depth, calibration, step_idx=step_idx
+                camera,
+                raw_rgb,
+                world_or_depth,
+                calibration,
+                step_idx=step_idx,
+                has_wrist_camera=self._episode_has_wrist_camera(),
             )
         raw = np.asarray(raw_rgb, dtype=np.uint8)
         annotated = self.annotate(raw, calibration, state)
