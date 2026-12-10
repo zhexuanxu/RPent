@@ -37,6 +37,10 @@ robots/rl/server.py  (thin CLI + re-export facade over robots/rl/pool/)
    - `tools/rl/sim_services_5env_h100.example.yaml` — dedicated 8× 80 GB H100 5-Env + 8× SAM3 node (`144` concurrent slots) paired with 6-node 27B Async GRPO.
    - `tools/rl/sim_services_4env_sft_h100.example.yaml` — dedicated 8× 80 GB H100 4-Env + 8× SAM3 SFT collection node (`208` concurrent slots across `libero`, `robotwin`, `robolab`, `metaworld`).
    - `tools/rl/sim_services_48gpu.example.yaml` — multi-node `SimPoolRouter` + sleepable collocated pools layout.
+   - `tools/rl/sim_services_pear80_stage1_5env_h100.example.yaml` — 80-GPU Stage 1 (Steps 1–65) 5-Env PEAR 1-slot + CUDA MPS template (`556` workers/node = `1,112` slots across 2×8×H100 env nodes).
+   - `tools/rl/sim_services_pear80_stage2_7env_h100.example.yaml` — 80-GPU Stage 2 (Steps 66–120) 7-Env PEAR 1-slot + CUDA MPS template (`444` workers/node = `888` slots across 2×8×H100 env nodes).
+   - `tools/rl/sim_services_pear80_stage3_7env_sim2real_h100.example.yaml` — 80-GPU Stage 3 (Steps 121–200) Sim2Real 7-Env PEAR 1-slot + CUDA MPS template (`444` workers/node = `888` slots, `RPENT_SIM2REAL_CONFIG=stage3`, `robolab` shoulder randomization, `robopaint` Sim2Real isolation).
+   - `tools/rl/sim_routers_pear80_7env.example.yaml` — compute-head 7-Env `SimPoolRouter` template aggregating 2 dedicated 8×H100 simulator nodes on ports `28561–28567`.
 2. **Full-concurrency warm worker pools with crash detection & retry**:
    Each `SimPoolManager` pre-warms `workers` processes pinned round-robin across configured GPUs, matches handshakes by explicit `--worker-id`, exposes `workers_target` / `workers_total` / `workers_idle` / `active_sessions` on `GET /health`, polls `proc.poll()` every `0.5s` during startup to catch transient simulator crashes immediately (retrying up to `3×`), and guards `_replace_worker()` with an idempotent `replaced` flag so concurrent cohort aborts never leak or double-respawn workers.
 3. **Tier 1 Lossless + Tier 2 `render_quality` (`high` | `fast`) + PEAR Single-Slot IsaacSim Hardening**:

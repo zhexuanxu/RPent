@@ -142,21 +142,60 @@ def test_curobo_client_and_server_world_hash_and_lock():
 
 
 def test_sim_service_yaml_templates_valid_and_no_private_ips():
+    private_url_re = re.compile(
+        r"http://(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+"
+    )
+    private_host_re = re.compile(r"(?:henv_|xzxuan)", re.IGNORECASE)
     for rel in (
         "tools/rl/sim_services_6env_h100.example.yaml",
         "tools/rl/sim_services_stage1_4env_h100.example.yaml",
         "tools/rl/sim_services_6env_5node_h100.example.yaml",
+        "tools/rl/sim_services_pear80_stage1_5env_h100.example.yaml",
+        "tools/rl/sim_services_pear80_stage2_7env_h100.example.yaml",
+        "tools/rl/sim_services_pear80_stage3_7env_sim2real_h100.example.yaml",
     ):
         text = (RPENT_ROOT / rel).read_text()
-        assert not re.search(
-            r"http://(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+", text
-        )
-        assert "/mnt/public/" not in text and "/dev/shm/" not in text
+        assert not private_url_re.search(text), rel
+        assert not private_host_re.search(text), rel
+        assert "/mnt/public/" not in text and "/dev/shm/" not in text, rel
         cfg = yaml.safe_load(text)
         assert "sam3" in cfg and "simulators" in cfg
         if "robotwin" in cfg["simulators"]:
             assert "curobo" in cfg
             assert cfg["curobo"]["backend_base_port"] == 28530
+
+    s1 = yaml.safe_load(
+        (RPENT_ROOT / "tools/rl/sim_services_pear80_stage1_5env_h100.example.yaml").read_text()
+    )
+    assert sum(int(v["workers"]) for v in s1["simulators"].values()) == 556
+    assert set(s1["simulators"]) == {"robolab", "robopaint", "maniskill", "libero", "metaworld"}
+
+    s2 = yaml.safe_load(
+        (RPENT_ROOT / "tools/rl/sim_services_pear80_stage2_7env_h100.example.yaml").read_text()
+    )
+    assert sum(int(v["workers"]) for v in s2["simulators"].values()) == 444
+    assert len(s2["simulators"]) == 7
+
+    s3 = yaml.safe_load(
+        (
+            RPENT_ROOT / "tools/rl/sim_services_pear80_stage3_7env_sim2real_h100.example.yaml"
+        ).read_text()
+    )
+    assert sum(int(v["workers"]) for v in s3["simulators"].values()) == 444
+    assert s3["env"]["RPENT_SIM2REAL_CONFIG"] == "stage3"
+    assert s3["simulators"]["robolab"]["env"]["RPENT_ROBOLAB_RANDOMIZE_SHOULDER"] == "1"
+    assert s3["simulators"]["robopaint"]["env"]["RPENT_SIM2REAL_CONFIG"] == ""
+
+    router_rel = "tools/rl/sim_routers_pear80_7env.example.yaml"
+    router_text = (RPENT_ROOT / router_rel).read_text()
+    assert not private_url_re.search(router_text)
+    assert not private_host_re.search(router_text)
+    assert "/mnt/public/" not in router_text and "/dev/shm/" not in router_text
+    router_cfg = yaml.safe_load(router_text)
+    assert len(router_cfg["routers"]) == 7
+    assert {int(v["port"]) for v in router_cfg["routers"].values()} == set(range(28561, 28568))
+    for r in router_cfg["routers"].values():
+        assert len(r["backends"]) == 2
 
 
 # ---------------------------------------------------------------------------
