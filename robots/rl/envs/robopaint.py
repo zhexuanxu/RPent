@@ -265,7 +265,7 @@ def _reap_player_processes(handles: list[tuple[int, int]] | list[int]) -> None:
         for fd in pending:
             poller.register(fd, select.POLLIN)
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            deadline = time.monotonic() + (5.0 if sig == signal.SIGKILL else 1.0)
+            deadline = time.monotonic() + (10.0 if sig == signal.SIGKILL else 1.0)
             _reap_direct_children()
             for fd, _ in poller.poll(0):
                 pending.discard(fd)
@@ -877,7 +877,16 @@ class LocalRoboPaintEnv:
     def _settle(self, reason: _ExportReason, started: datetime) -> None:
         self.episode_ended = True
         # At the native step limit Unity writes the terminal canvas at its quit boundary.
-        self._close_player()
+        try:
+            self._close_player()
+        except RoboPaintError:
+            raise
+        except Exception as exc:
+            raise RoboPaintError(
+                "unity_close",
+                f"Unity player did not shut down cleanly during settlement: {exc}",
+                retryable=True,
+            ) from exc
         canvas, digest, metadata = _read_export(
             self.directory / "paintings", reason, self.attempt_actions, started
         )
@@ -1063,6 +1072,14 @@ class RoboPaintRLPrimitives(RecordedPerception):
         except RoboPaintError as exc:
             self.infrastructure_error = exc.as_dict()
             raise
+        except Exception as exc:
+            wrapped = RoboPaintError(
+                "unity_runtime",
+                f"Unexpected RoboPaint runtime error during {name}: {exc}",
+                retryable=True,
+            )
+            self.infrastructure_error = wrapped.as_dict()
+            raise wrapped from exc
         self.env_steps += 1
         state = self.robot_state()
         measured_xyz = np.asarray(state["xyz"])

@@ -809,3 +809,98 @@ def test_robo_paint_receipt_rounds_centimetres_and_eagerly_encodes_only_requeste
             assert image.size == (512, 384)
     finally:
         env.close()
+
+
+def test_unity_close_timeout_during_settle_latches_retryable_infra_error(
+    flight, monkeypatch
+):
+    from robots.rl.pool.worker import _WorkerSessionHost, WorkerInfrastructureError
+    from robots.rl.toolkit import RLToolkit
+
+    env = flight.open(flight.task, reward_endpoint="http://localhost:5000")
+    original_close = env._close_player
+
+    def _boom_close() -> None:
+        raise RuntimeError("1 Unity processes did not exit")
+
+    monkeypatch.setattr(env, "_close_player", _boom_close)
+    toolkit = RLToolkit(
+        runtime_kwargs={"env": env, "sam3_client": None},
+        environment="robopaint",
+    )
+    worker = object.__new__(_WorkerSessionHost)
+    worker.environment = "robopaint"
+    worker._env = env
+    worker._toolkit = toolkit
+    worker._sessions = {}
+    worker._spec = SimpleNamespace(finalize_on_exit=False)
+    try:
+        with pytest.raises(WorkerInfrastructureError) as exc_info:
+            worker.execute({"name": "submit_painting", "arguments": {}})
+        assert exc_info.value.retryable is True
+        assert exc_info.value.detail["kind"] == "unity_close"
+        assert "1 Unity processes did not exit" in exc_info.value.detail["message"]
+        assert toolkit.infrastructure_error is not None
+        assert toolkit.infrastructure_error["kind"] == "unity_close"
+        assert toolkit.infrastructure_error["retryable"] is True
+        assert env.terminal_result is None
+    finally:
+        monkeypatch.setattr(env, "_close_player", original_close)
+        env.close()
+
+
+def test_unexpected_runtime_error_in_robopaint_step_latches_retryable_infra_error(
+    flight, monkeypatch
+):
+    env = flight.open(flight.task, reward_endpoint="http://localhost:5000")
+    primitives = RoboPaintRLPrimitives(
+        env=env, sam3_client=None, check_cancelled=lambda: None
+    )
+
+    def _boom_step(name: str, arguments: dict) -> None:
+        raise RuntimeError("unexpected unity bridge failure")
+
+    monkeypatch.setattr(env, "step", _boom_step)
+    try:
+        with pytest.raises(RoboPaintError, match="unexpected unity bridge failure") as err:
+            primitives.submit_painting()
+        assert err.value.kind == "unity_runtime"
+        assert err.value.retryable is True
+        assert primitives.infrastructure_error is not None
+        assert primitives.infrastructure_error["kind"] == "unity_runtime"
+        assert primitives.infrastructure_error["retryable"] is True
+    finally:
+        env.close()
+
+
+def test_robopaint_worker_rejects_done_without_terminal_result_as_retryable():
+    from robots.rl.pool.worker import _WorkerSessionHost, WorkerInfrastructureError
+    from rpent.tools import ToolResult
+
+    class _FakeToolkit:
+        infrastructure_error = None
+        truncated = False
+        sam3_service_errors: list = []
+
+        def execute_tool(self, name: str, arguments: dict):
+            return ToolResult(data={"status": "error"})
+
+        def completion_result(self):
+            return None
+
+        def solved(self) -> bool:
+            return False
+
+        def progress(self):
+            return None
+
+    worker = object.__new__(_WorkerSessionHost)
+    worker.environment = "robopaint"
+    worker._env = SimpleNamespace(episode_ended=True, terminal_result=None)
+    worker._toolkit = _FakeToolkit()
+    worker._sessions = {}
+    worker._spec = SimpleNamespace(finalize_on_exit=False)
+    with pytest.raises(WorkerInfrastructureError) as exc_info:
+        worker.execute({"name": "submit_painting", "arguments": {}})
+    assert exc_info.value.retryable is True
+    assert exc_info.value.detail["kind"] == "unity_settle_incomplete"
