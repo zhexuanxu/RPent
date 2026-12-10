@@ -170,6 +170,8 @@ def _create_worker_class():
                 "action_scale": self.action_scale.tolist(),
                 "arms": ["left", "right"],
                 "explicit_reset_only": True,
+                "supports_set_gripper_width": True,
+                "supports_move_pose": True,
                 "perception_cameras": sorted(self._perception_cameras),
                 "agent_observation": self.controller.get("agent_observation", {}),
                 "projection_views": self.controller.get("projection_views", {}),
@@ -269,12 +271,19 @@ def _create_worker_class():
             states: dict[str, dict[str, bool | float | None]] = {}
             for arm in ("left", "right"):
                 if raw.config.is_dummy:
-                    states[arm] = {"gripper_open": None, "gripper_position": None}
+                    states[arm] = {
+                        "gripper_open": None,
+                        "gripper_position": None,
+                        "gripper_max_width": 0.085,
+                    }
                     continue
                 hand = raw.robot.child(arm).child("end_effector")
                 states[arm] = {
                     "gripper_open": bool(hand.is_open),
                     "gripper_position": float(hand.position),
+                    "gripper_max_width": float(
+                        getattr(hand, "max_width", 0.085) or 0.085
+                    ),
                 }
             return states
 
@@ -887,6 +896,94 @@ def _create_worker_class():
                 "arm": arm_name,
                 "target_gripper_open": bool(open),
                 "steps_used": iterations,
+                "robot_state": self.get_robot_state(),
+            }
+
+        def set_gripper_width(self, arm: str, *, width_m: float) -> dict[str, Any]:
+            arm_idx = self._arm_index(arm)
+            arm_name = ["left", "right"][arm_idx]
+            self._refresh_robot_state()
+            raw = self._raw_rlinf_env()
+            if raw.config.is_dummy:
+                return {
+                    "ok": True,
+                    "arm": arm_name,
+                    "target_width_m": float(width_m),
+                    "gripper_position": float(width_m),
+                    "gripper_max_width": 0.085,
+                    "steps_used": 1,
+                    "robot_state": self.get_robot_state(),
+                }
+            hand = raw.robot.child(arm_name).child("end_effector")
+            max_w = float(getattr(hand, "max_width", 0.085) or 0.085)
+            clamped = float(np.clip(width_m, 0.0, max_w))
+            if clamped <= 0.002 and callable(getattr(hand, "close", None)):
+                hand.close()
+            elif clamped >= max_w - 0.002 and callable(getattr(hand, "open", None)):
+                hand.open()
+            elif callable(getattr(hand, "move", None)):
+                hand.move(clamped)
+            else:
+                return self.set_gripper(arm_name, open=clamped >= 0.5 * max_w)
+            time.sleep(self.controller["gripper_settle_s"])
+            gstate = self._gripper_states()[arm_name]
+            measured = float(gstate.get("gripper_position") or 0.0)
+            return {
+                "ok": abs(measured - clamped) <= max(0.01, 0.08 * max_w),
+                "arm": arm_name,
+                "target_width_m": clamped,
+                "gripper_position": measured,
+                "gripper_max_width": max_w,
+                "steps_used": 1,
+                "robot_state": self.get_robot_state(),
+            }
+
+        def move_pose(self, arm: str, target_pose_xyzw: Any) -> dict[str, Any]:
+            """Move one arm's O_T_EE to target [x,y,z,qx,qy,qz,qw] expressed in right_base."""
+            arm_idx = self._arm_index(arm)
+            arm_name = ["left", "right"][arm_idx]
+            target_world = np.asarray(target_pose_xyzw, dtype=np.float32).reshape(7)
+            self._refresh_robot_state()
+            left, right = self._arm_poses()
+            start_local = left if arm_idx == 0 else right
+            start_world = self._pose_to_world(arm_name, start_local)
+            start_rot = Rotation.from_quat(start_world[3:])
+            target_rot = Rotation.from_quat(target_world[3:])
+            rot_angle = float((target_rot * start_rot.inv()).magnitude())
+            steps_used = 0
+            if rot_angle > self.controller["rotate_tolerance_rad"]:
+                delta_rpy = (target_rot * start_rot.inv()).as_euler("xyz")
+                r_res = self.rotate_delta(arm_name, delta_rpy)
+                steps_used += int(r_res.get("steps_used", 0))
+            self._refresh_robot_state()
+            left, right = self._arm_poses()
+            after_rot_local = left if arm_idx == 0 else right
+            after_rot_world = self._pose_to_world(arm_name, after_rot_local)
+            delta_xyz = target_world[:3] - after_rot_world[:3]
+            if float(np.linalg.norm(delta_xyz)) > self.controller["move_tolerance_m"]:
+                m_res = self.move_delta(arm_name, delta_xyz)
+                steps_used += int(m_res.get("steps_used", 0))
+            self._refresh_robot_state()
+            left, right = self._arm_poses()
+            final_local = left if arm_idx == 0 else right
+            final_world = self._pose_to_world(arm_name, final_local)
+            pos_err = float(np.linalg.norm(target_world[:3] - final_world[:3]))
+            rot_err = float(
+                (target_rot * Rotation.from_quat(final_world[3:]).inv()).magnitude()
+            )
+            return {
+                "ok": (
+                    pos_err <= self.controller["move_tolerance_m"]
+                    and rot_err <= self.controller["rotate_tolerance_rad"]
+                ),
+                "arm": arm_name,
+                "coordinate_frame": "right_base",
+                "start_tcp_pose": start_world.tolist(),
+                "final_tcp_pose": final_world.tolist(),
+                "target_tcp_pose": target_world.tolist(),
+                "final_error_m": pos_err,
+                "final_error_rad": rot_err,
+                "steps_used": steps_used,
                 "robot_state": self.get_robot_state(),
             }
 

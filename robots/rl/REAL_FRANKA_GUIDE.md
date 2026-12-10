@@ -1,119 +1,120 @@
-# Real Franka Panda + Robotiq 2F-85 Zero-Shot Deployment Guide
+# Real Franka Panda / FR3 + Robotiq 2F-85 Zero-Shot RL Deployment Guide
 
-This guide covers deploying a multi-env RL trained RPent VLM policy (e.g., Qwen3.5-27B) **zero-shot** onto physical single-arm (`real_franka`) or dual-arm (`real_dual_franka`) Franka Panda robots equipped with Robotiq 2F-85 parallel-jaw grippers and Intel RealSense RGB-D cameras.
+This guide covers deploying a multi-environment RL-trained RPent VLM policy (e.g., `Qwen3.8-27B` Base / Stage 1 / Stage 2 / Stage 3 checkpoints) **zero-shot** onto physical single-arm (`real_franka`) or dual-arm (`real_dual_franka`) Franka Research 3 / Panda robots equipped with Robotiq 2F-85 (or Franka Hand) parallel-jaw grippers and Intel RealSense RGB-D cameras.
 
 ---
 
 ## 1. Architecture & 100% Sim-to-Real Contract Parity
 
-Both adapters (`robots/rl/envs/real_franka.py` and `robots/rl/envs/real_dual_franka.py`) reuse the existing hardware drivers (`rlinf.envs.real.franka.base.FrankaEnv` and `rlinf.envs.real.franka.dual_franka_tcp.DualFrankaTCPEnv`) while exposing the exact same `RLToolkit` interface trained in simulation:
+`tools/rl/run_real_franka.py` and `robots/rl/envs/real_franka_rpc.py` bridge the RL-v2 `RLToolkit` directly onto RPent's battle-tested hardware RPC servers (`robots.franka.env_server` and `robots.dual_franka.env_server`, supporting both single-node and two-node Ray `RealWorldEnv` deployments):
 
-| Layer | Single-Arm (`real_franka`) | Dual-Arm (`real_dual_franka`) | Simulation Counterpart |
+| Layer | Single-Arm (`real_franka`) | Dual-Arm (`real_dual_franka`) | Simulation RL Counterpart |
 | :--- | :--- | :--- | :--- |
-| **General Frame** | `panda_link0` (`+X` forward, `+Y` left, `+Z` up) | Midpoint of left/right `panda_link0` via `T_right_from_left` | `robolab` / `libero` / `robotwin` / `robodojo` |
-| **TCP Definition** | Dynamic Robotiq 2F-85 inner-pad midpoint, 90° Z `grasp_axes` (`+X` closing, `+Z` approach) | Same per arm | Exact match with RoboLab DROID + ManiSkill |
-| **Cameras (all RGB-D)** | `third_person` (eye-on-base) + `wrist` (eye-on-hand) | `overview` (eye-on-base) + `left_wrist` + `right_wrist` (eye-on-hand) | 2-view single-arm / 3-view dual-arm (`512×384`) |
-| **Perception Tools** | `view_env`, `segment` (SAM3), `back_project` (MAD outlier filter + 1px mask erosion) | Same across all 3 cameras | Stage 3 Sim2Real pipeline |
-| **Action Batch** | `execute_actions` (`move_to`, `set_gripper`, `observe`) — **no `finish` tool** | Same with `arm: "left" \| "right"` | Unified RL-v2 schema |
-| **Gripper Modes** | `continuous` (`0..1` + `jaw_mm`) **or** `binary` (`<0.5` close / `>=0.5` open) | Same per arm | Switchable in YAML |
-| **Termination** | Operator terminal (`s`/`f`/Ctrl+C) + `--max-turns` hard cap | Same | Zero `finish` tool |
+| **General Frame** | Active arm `panda_link0` (`+X` forward, `+Y` left, `+Z` up) | **Midpoint of left & right `panda_link0`** (`+X` forward, `+Y` toward left arm, `+Z` up) | `robolab` / `libero` / `robotwin` / `robouniverse` |
+| **RPC World Frame Bridge** | `panda_link0` (or `left_base` / `right_base` on a dual rig via `--mode single --active-arm left\|right`) | `DualFrankaEnvServer` internal `right_base` shifted by `-0.5 * T_right_from_left.xyz` (zero double-offset) | Exact centimetre parity (`Centimeters`) |
+| **`F_T_EE` & Pad TCP** | Unwraps Franka Desk `F_T_EE` (`[0, 0, 0.1034 m, Rz(-45°)]`) to `panda_link8`, then applies dynamic inner-pad midpoint (`0.145..0.165 m`) | Same per arm; wrist eye-on-hand YAMLs auto-bind to `O_T_EE` or `link8` | Exact match with RoboLab DROID + ManiSkill |
+| **Cameras (all RGB-D)** | `third_person` (eye-on-base) + `wrist` (eye-on-hand) | `overview` (eye-on-base) + `left_wrist` + `right_wrist` (eye-on-hand) | Uncropped `640×480` -> `512×384` (`192` tok/img) |
+| **Tools** | `view_env`, `segment` (SAM3), `back_project` (MAD filter + 1px erosion), `execute_actions` (`max_actions=4`) | Same with `arm: "left" \| "right"` — **no `finish` tool** | Unified 4-tool RL-v2 schema |
+| **SGLang Parsing** | Supports **both** OpenAI `tool_calls` (`--tool-call-parser qwen3_coder`) **and** raw SGLang `<think>` + `<tool_call><function=...>` output | Same (`max_tokens=8192`) | 100% `Qwen35ToolCallParser` parity |
 
 ---
 
-## 2. Prerequisites & Dependencies
+## 2. Starting the Services
 
-1. **Robot Control Machine (RT kernel recommended)**:
-   - `franky` / `libfranka` matching your Franka FCI firmware.
-   - `pyrealsense2` (`librealsense2`) with USB 3.0 ports (1 port per RealSense D435/D455).
-   - Robotiq 2F-85 RS-485 USB adapter (`chmod a+rw /dev/ttyUSB*` or udev rule).
-   - Existing `rlinf.envs.real.franka` package on `PYTHONPATH`.
-2. **Inference Services (can run on a GPU server over LAN)**:
-   - **VLM**: SGLang / vLLM OpenAI-compatible server serving your RL checkpoint (`--model-url http://<host>:8000/v1`).
-   - **SAM3**: RPent SAM3 segmentation RPC server (`--sam3-endpoint http://<host>:9000`).
-
----
-
-## 3. Hardware Calibration Checklist
-
-### 3.1 Robotiq 2F-85 Mounting Angle (`flange_yaw_offset_rad`)
-Our General-Frame grasp convention defines:
-- **Tool `+Z`**: approach axis pointing outward from flange through the gripper pads.
-- **Tool `+X`**: jaw closing axis (the line along which the two pads move toward each other).
-
-Measure the angle between `panda_link8` `+X` and the Robotiq jaw closing axis:
-- Standard RoboLab/DROID mounting rotates by **90°** (`flange_yaw_offset_rad: 1.5707963267948966`).
-- Adjust `flange_to_palm_m` (default `0.149 m`) and `finger_length_m` (default `0.055 m`) if you mount a wrist-camera bracket or spacer plate between `panda_link8` and the Robotiq coupling!
-
-### 3.2 Eye-on-Base & Eye-on-Hand Camera Calibration (`easy_handeye`)
-All cameras (both overview and wrist RealSense cameras) run `segment` + `back_project`, so **every** camera needs an accurate hand-eye YAML:
-- **Single-arm**:
-  - `third_person`: eye-on-base calibration `T_base_from_cam` (camera optical frame → `panda_link0`).
-  - `wrist`: eye-on-hand calibration `T_flange_from_cam` (camera optical frame → `panda_link8`).
-- **Dual-arm**:
-  - `overview`: eye-on-base calibration `T_right_base_from_cam` (expressed in `right_base`).
-  - `left_wrist`: eye-on-hand calibration `T_left_flange_from_cam`.
-  - `right_wrist`: eye-on-hand calibration `T_right_flange_from_cam`.
-
-### 3.3 Dual-Arm Inter-Base Transform (`t_right_from_left`)
-Measure the rigid 6-DoF transform `T_right_from_left` mapping points from `left_base` into `right_base` (for example, by touching 4+ shared fiducial points on the table with both arms and solving Kabsch alignment). Place `xyz` and `quat_xyzw` (or a `4×4` matrix) in your YAML config.
-
-### 3.4 Verify Configuration Offline
-Copy the example config and run the verifier before enabling robot motion:
+### 2.1 Start the Hardware RPC Server on the Robot Control PC
+You can reuse your existing `robots/dual_franka/config/rig.yaml` (or `robots/franka/config/*.yaml`) directly without duplicating calibration paths:
 
 ```bash
-cp robots/rl/configs/real_franka_single.example.yaml my_franka.yaml
-# Edit robot_ip, gripper_port, camera serials, calibration YAMLs, and endpoints
-python3 tools/rl/verify_real_franka_calib.py --config my_franka.yaml
+export RLINF_NODE_RANK=0
+export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
+
+# Dual-arm FR3 rig (also supports single-arm testing via `--mode single --active-arm right|left`!):
+python -m robots.dual_franka.env_server \
+  --robot-config robots/dual_franka/config/rig.yaml \
+  --task-description "real_franka_rl_eval" \
+  --transport http --host 127.0.0.1 --port 18081
+
+# Or native single-arm FR3 rig:
+python -m robots.franka.env_server \
+  --robot-config robots/franka/config/rig.yaml \
+  --task-description "real_franka_rl_eval" \
+  --transport http --host 127.0.0.1 --port 18081
 ```
 
-Confirm `"ok": true`, check the reported `tcp_offset_z_mm` at openings `0.0 / 0.5 / 1.0`, and verify dual-arm `left_base_general_m` (`+Y > 0`) vs `right_base_general_m` (`-Y < 0`).
+### 2.2 Start SAM3 & SGLang VLM Servers
+- **SAM3 Server** (on local GPU or LAN/SSH tunnel):
+  ```bash
+  export SAM3_CHECKPOINT_PATH=/path/to/sam3.pt
+  python -m rpent.robots.components.sam3_server \
+    --transport http --host 127.0.0.1 --port 44879 --cuda-device 0
+  ```
+- **SGLang VLM Server** (on multi-GPU H100/A100 server, exposed via LAN or SSH tunnel; works with or without `--tool-call-parser`):
+  ```bash
+  python -m sglang.launch_server \
+    --model-path /path/to/Qwen3.8-27B_or_ckpt \
+    --served-model-name Qwen3.8-27B \
+    --trust-remote-code --tp-size 2 \
+    --context-length 65536 --mamba-full-memory-ratio 0.65 \
+    --host 127.0.0.1 --port 30100
+  ```
 
 ---
 
-## 4. Dry-Run & Zero-Shot Launch
+## 3. Calibration & Read-Only Live Verification
 
-### Step 1 — Dry-Run Without Moving Hardware
-Verify prompt rendering, tool schemas, and VLM/SAM3 connectivity using `--dry-run-mock`:
+Before allowing any physical motion, verify SE(3) transforms, `F_T_EE` + Robotiq TCP round-trip, dual-arm midpoint coordinates, and live RGB-D depth streams (connecting with `reset_on_connect=False`, **zero robot motion**):
 
 ```bash
+# Offline + live read-only RPC check (dual-arm midpoint frame):
+python3 tools/rl/verify_real_franka_calib.py \
+  --config robots/dual_franka/config/rig.yaml \
+  --mode dual \
+  --live-env-endpoint http://127.0.0.1:18081
+
+# Read-only first-turn VLM + SAM3 planning check (stops automatically before execute_actions):
 python3 tools/rl/run_real_franka.py \
-  --config my_franka.yaml \
-  --task "pick up the red block and place it in the bowl" \
-  --dry-run-mock \
-  --max-turns 3
+  --config robots/dual_franka/config/rig.yaml \
+  --mode dual \
+  --env-endpoint http://127.0.0.1:18081 \
+  --sam3-endpoint http://127.0.0.1:44879 \
+  --model-url http://127.0.0.1:30100/v1 \
+  --model-name Qwen3.8-27B-Base \
+  --task "pick up the orange cube and place it in the white plate" \
+  --observe-only \
+  --output-dir runs/verify_observe_only
 ```
 
-### Step 2 — Supervised Hardware Run (`--confirm-before-move`)
-Always start with `--confirm-before-move` (enabled by default in the example YAMLs) and keep a hand on the Franka physical E-stop:
+---
 
+## 4. Running Real-Robot Checkpoint Trials (Dual-Arm & Single-Arm)
+
+### 4.1 Dual-Arm Mode (Mount-Midpoint General Frame, 3 Cameras)
 ```bash
+# Supervised mode (--confirm-before-move prints target cm pose & waits for Enter/y):
 python3 tools/rl/run_real_franka.py \
-  --config my_franka.yaml \
-  --task "pick up the red block and place it in the bowl" \
+  --config robots/dual_franka/config/rig.yaml \
+  --mode dual \
+  --env-endpoint http://127.0.0.1:18081 \
+  --sam3-endpoint http://127.0.0.1:44879 \
+  --model-url http://127.0.0.1:30121/v1 \
+  --model-name Qwen3.8-27B-Step120 \
+  --task "pick up the orange cube and place it in the white plate" \
   --confirm-before-move \
-  --output-dir runs/real_franka_demo_01
+  --output-dir runs/dual_step120_trial01
 ```
 
-Before every `move_to`, the terminal prints the current and target TCP pose in centimetres and waits for `y` / `n` / `q`. After each turn, press Enter to continue, `s` to mark task success and finish cleanly, or `f` to mark failure and stop.
-
-### Step 3 — Autonomous Hardware Run (`--no-confirm`)
-Once calibration accuracy (`<= 1 cm` between `back_project` and TCP touch) and workspace bounds are verified:
-
+### 4.2 Single-Arm Mode on a Dual-Arm Rig (Active Arm `panda_link0` Frame, Idle Arm Parked)
 ```bash
 python3 tools/rl/run_real_franka.py \
-  --config my_franka.yaml \
-  --task "pick up the red block and place it in the bowl" \
-  --no-confirm \
-  --max-turns 30 \
-  --output-dir runs/real_franka_auto_01
+  --config robots/dual_franka/config/rig.yaml \
+  --mode single --active-arm right \
+  --env-endpoint http://127.0.0.1:18081 \
+  --sam3-endpoint http://127.0.0.1:44879 \
+  --model-url http://127.0.0.1:30110/v1 \
+  --model-name Qwen3.8-27B-Step60 \
+  --task "pick up the orange cube and place it in the white plate" \
+  --confirm-before-move \
+  --output-dir runs/single_right_step60_trial01
 ```
 
-While running autonomously, type `s` + Enter at any moment to record success and terminate the episode, `f` + Enter to stop as failure, or press `Ctrl+C` to abort immediately.
-
----
-
-## 5. Safety Guardrails Built into the Adapter
-- **Workspace box clipping**: `safety.workspace_min_xyz_m` / `workspace_max_xyz_m` clamp every Cartesian target before stepping.
-- **Step rate limits**: `safety.max_step_m` (default `2.5 cm/tick`) and `safety.max_step_rad` (`0.15 rad/tick`).
-- **Contact force/torque abort**: external wrench exceeding `max_force_n` (default `35 N`) or `max_torque_nm` (`8 Nm`) aborts motion immediately with `status="partial", reason="contact_force_limit"`.
-- **RealSense near-field protection**: depth pixels `< 12 cm` on wrist cameras and `> 2.5 m` are filtered as `NaN`, and `back_project` runs MAD outlier rejection (`3.5σ`) + 1px SAM3 mask erosion by default.
+Add `--no-confirm` once workspace limits and projected coordinates are verified for autonomous execution (type `s` + Enter to record success, `f` + Enter to stop as failure, or press physical E-stop / `Ctrl+C` at any time).

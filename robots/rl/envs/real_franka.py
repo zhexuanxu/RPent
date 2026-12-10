@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real single-arm Franka + Robotiq 2F-85 RL-v2 adapter (2x RealSense RGB-D).
+"""Real single-arm Franka + Robotiq/Franka-Hand RL-v2 adapter (2x RealSense RGB-D).
 
-Reuses the existing ``rlinf.envs.real.franka.base.FrankaEnv`` /
-``RPentFrankaEnv`` hardware driver (``franky`` + Robotiq RS-485 + RealSense)
-and bridges it cleanly onto the unified ``RLToolkit`` / ``RecordedPerception``
-/ ``Centimeters`` / General-Frame contract used during 6-env simulation RL.
+Supports:
+1. ``RPCRealSingleFrankaBackend`` (connected to ``robots.franka.env_server``);
+2. ``RPCRealSingleArmOnDualBackend`` (driving either the ``right`` or ``left`` arm
+   of ``robots.dual_franka.env_server`` in that arm's native ``panda_link0`` General
+   Frame while keeping the idle arm parked);
+3. In-process / mock ``FrankaEnv`` drivers for offline ``--dry-run-mock`` testing.
 """
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -32,11 +35,13 @@ from robots.rl.envs.real_franka_common import (
     ConfirmMoveFn,
     RobotiqGeometryConfig,
     SafetyConfig,
-    flange_to_tcp_pose,
-    load_easy_handeye_matrix,
+    load_easy_handeye_entry,
     matrix_to_pose_xyzw,
+    o_t_ee_to_flange_matrix,
+    o_t_ee_to_tcp_pose,
     pose_xyzw_to_matrix,
-    tcp_to_flange_pose,
+    resolve_eye_on_hand_parent_matrix,
+    tcp_to_o_t_ee_pose,
     wrench_exceeds_limit,
 )
 from robots.rl.envs.servo import (
@@ -52,7 +57,7 @@ from rpent.tools import ToolResult
 
 
 class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
-    """Single-arm physical Franka Panda + Robotiq 2F-85 adapter (2x RealSense RGB-D)."""
+    """Single-arm physical Franka adapter matching the unified RL-v2 contract."""
 
     cameras = ("third_person", "wrist")
     defer_unrecorded_capture = True
@@ -123,12 +128,24 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             **(dict(camera_raw_keys) if camera_raw_keys else {}),
         }
         self._ext_cal: dict[str, np.ndarray] = {}
+        self._ext_cal_frame: dict[str, Literal["o_t_ee", "flange"]] = {}
         for cam_name, source in (camera_calibrations or {}).items():
-            self._ext_cal[cam_name] = (
-                np.asarray(source, dtype=np.float64)
-                if isinstance(source, np.ndarray)
-                else load_easy_handeye_matrix(source)
-            )
+            if isinstance(source, np.ndarray):
+                self._ext_cal[cam_name] = np.asarray(source, dtype=np.float64)
+                self._ext_cal_frame[cam_name] = "o_t_ee"
+            else:
+                mat, hint = load_easy_handeye_entry(source)
+                self._ext_cal[cam_name] = mat
+                self._ext_cal_frame[cam_name] = hint
+        self._obs_accepts_key = False
+        obs_fn = getattr(self.env, "get_live_camera_observation", None)
+        if callable(obs_fn):
+            try:
+                self._obs_accepts_key = (
+                    "requested_key" in inspect.signature(obs_fn).parameters
+                )
+            except (TypeError, ValueError):
+                self._obs_accepts_key = False
         self._confirm_move_fn = confirm_move_fn
         self._operator_done = False
         self._operator_success = False
@@ -138,6 +155,7 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             {
                 **self.coordinates.metadata(),
                 "tool_rotation_to_native_flange": self.tool_rotation.tolist(),
+                "f_t_ee": self.robotiq.f_t_ee_matrix().tolist(),
                 "gripper_mode": self.robotiq.gripper_mode,
             },
             None,
@@ -164,9 +182,12 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         )
         return {"terminated": terminated, "truncated": truncated}
 
-    def _read_flange_matrix(self) -> np.ndarray:
+    def _read_o_t_ee_matrix(self) -> np.ndarray:
         pose = self.env.get_tcp_pose()
         return pose_xyzw_to_matrix(pose)
+
+    def _read_flange_matrix(self) -> np.ndarray:
+        return o_t_ee_to_flange_matrix(self._read_o_t_ee_matrix(), self.robotiq)
 
     def _read_opening(self) -> float:
         getter = getattr(self.env, "get_gripper_position", None)
@@ -174,10 +195,16 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             return float(np.clip(getter(), 0.0, 1.0))
         st = getattr(self.env, "_franka_state", None)
         if st is not None and getattr(st, "gripper_position", None) is not None:
-            return float(np.clip(st.gripper_position, 0.0, 1.0))
+            max_m = max(self.robotiq.max_jaw_mm / 1000.0, 1e-4)
+            raw_val = float(st.gripper_position)
+            norm_val = raw_val / max_m if raw_val <= 0.20 else raw_val
+            return float(np.clip(norm_val, 0.0, 1.0))
         return 1.0 if bool(self.env.get_gripper_open()) else 0.0
 
     def _read_wrench(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        wrench_fn = getattr(self.env, "get_wrench", None)
+        if callable(wrench_fn):
+            return wrench_fn()
         st = getattr(self.env, "_franka_state", None)
         if st is None:
             return None, None
@@ -188,9 +215,9 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         return Measurement(flange[:3, 3], flange[:3, :3], self._read_opening())
 
     def measure(self) -> Measurement:
-        flange = self._read_flange_matrix()
+        o_t_ee = self._read_o_t_ee_matrix()
         opening = self._read_opening()
-        tcp_xyz, tool_rot = flange_to_tcp_pose(flange, opening, self.robotiq)
+        tcp_xyz, tool_rot = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
         return Measurement(
             self.coordinates.points(tcp_xyz),
             self.coordinates.orientation(tool_rot),
@@ -206,8 +233,8 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             "env_steps": self.env_steps,
         }
 
-    def _send_flange_pose(self, flange_mat: np.ndarray) -> None:
-        pose_xyzw = matrix_to_pose_xyzw(flange_mat).astype(np.float32)
+    def _send_o_t_ee_pose(self, o_t_ee_mat: np.ndarray) -> None:
+        pose_xyzw = matrix_to_pose_xyzw(o_t_ee_mat).astype(np.float32)
         if callable(getattr(self.env, "move_to_pose", None)):
             self.env.move_to_pose(pose_xyzw)
         elif callable(getattr(self.env, "_move_action", None)):
@@ -221,7 +248,6 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
     def _pose_action(
         self, current: Measurement, xyz: np.ndarray, rotation: np.ndarray
     ) -> tuple[np.ndarray, float, float]:
-        # Not used directly because move_to runs explicit wrench-guarded Cartesian servo.
         raise NotImplementedError
 
     def _step(self, action: np.ndarray) -> None:
@@ -232,11 +258,14 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         xyz: list[float] | None = None,
         orientation_rpy: list[float] | None = None,
     ) -> ToolResult:
-        """Move the Robotiq pad-midpoint TCP to absolute General-Frame pose (m, rad)."""
+        """Move the gripper pad-midpoint TCP to absolute General-Frame pose (m, rad)."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         if xyz is None and orientation_rpy is None:
             return ToolResult(data={"error": "Supply xyz, orientation_rpy, or both."})
+        inv_fn = getattr(self.env, "invalidate_cache", None)
+        if callable(inv_fn):
+            inv_fn()
         start = self.measure()
         req_xyz = start.xyz if xyz is None else np.asarray(xyz, dtype=np.float64)
         clipped_xyz, was_clipped = self.safety.clip_tcp_general(req_xyz)
@@ -247,7 +276,9 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         )
         disp = float(np.linalg.norm(clipped_xyz - start.xyz))
         if self._confirm_move_fn is not None:
-            if not self._confirm_move_fn("arm", clipped_xyz, rpy_of(target_rot_gen), disp):
+            if not self._confirm_move_fn(
+                "arm", clipped_xyz, rpy_of(target_rot_gen), disp
+            ):
                 return ToolResult(
                     data={
                         "status": "partial",
@@ -264,14 +295,27 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         pos_err = disp
         rot_err = 0.0
 
-        for step_i in range(self.safety.max_motion_steps):
+        use_rpc_chunks = bool(getattr(self.env, "rpc_smooth_chunks", False))
+        step_cap_m = (
+            max(self.safety.max_step_m, 0.12)
+            if use_rpc_chunks
+            else self.safety.max_step_m
+        )
+        step_cap_rad = (
+            max(self.safety.max_step_rad, 0.60)
+            if use_rpc_chunks
+            else self.safety.max_step_rad
+        )
+        max_iters = 16 if use_rpc_chunks else self.safety.max_motion_steps
+
+        for step_i in range(max_iters):
             self._check_cancelled()
             if self.ended:
                 reason = self._ended_reason()
                 break
-            flange = self._read_flange_matrix()
+            o_t_ee = self._read_o_t_ee_matrix()
             opening = self._read_opening()
-            cur_tcp, cur_tool = flange_to_tcp_pose(flange, opening, self.robotiq)
+            cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
             dp = target_world_xyz - cur_tcp
             rotvec = Rotation.from_matrix(target_world_tool @ cur_tool.T).as_rotvec()
             pos_err = float(np.linalg.norm(dp))
@@ -285,19 +329,19 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             if step_i > 0 and wrench_exceeds_limit(force, torque, self.safety):
                 reason = "blocked"
                 break
-            next_tcp = cur_tcp + _clip_norm(dp, self.safety.max_step_m)
+            next_tcp = cur_tcp + _clip_norm(dp, step_cap_m)
             next_tool = (
-                Rotation.from_rotvec(
-                    _clip_norm(rotvec, self.safety.max_step_rad)
-                ).as_matrix()
+                Rotation.from_rotvec(_clip_norm(rotvec, step_cap_rad)).as_matrix()
                 @ cur_tool
             )
-            cmd_flange = tcp_to_flange_pose(next_tcp, next_tool, opening, self.robotiq)
-            self._send_flange_pose(cmd_flange)
+            cmd_o_t_ee = tcp_to_o_t_ee_pose(
+                next_tcp, next_tool, opening, self.robotiq
+            )
+            self._send_o_t_ee_pose(cmd_o_t_ee)
         else:
-            flange = self._read_flange_matrix()
+            o_t_ee = self._read_o_t_ee_matrix()
             opening = self._read_opening()
-            cur_tcp, cur_tool = flange_to_tcp_pose(flange, opening, self.robotiq)
+            cur_tcp, cur_tool = o_t_ee_to_tcp_pose(o_t_ee, opening, self.robotiq)
             pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
             rot_err = float(
                 Rotation.from_matrix(target_world_tool @ cur_tool.T).magnitude()
@@ -321,7 +365,7 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         )
 
     def set_gripper(self, opening: float) -> ToolResult:
-        """Command Robotiq 2F-85 in either continuous (0..1) or binary (<0.5/>=0.5) mode."""
+        """Command gripper in either continuous (0..1) or binary (<0.5/>=0.5) mode."""
         if self.ended:
             return ToolResult(data={"error": "episode_ended"})
         self._check_cancelled()
@@ -330,7 +374,9 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         binary_mismatch = False
         if self.robotiq.gripper_mode == "binary":
             binary_target = 1.0 if target_opening >= 0.5 else 0.0
-            binary_mismatch = abs(target_opening - binary_target) > self.safety.opening_tolerance
+            binary_mismatch = (
+                abs(target_opening - binary_target) > self.safety.opening_tolerance
+            )
             cmd_open = binary_target >= 0.5
             if callable(getattr(self.env, "set_gripper", None)):
                 self.env.set_gripper(open=cmd_open)
@@ -367,23 +413,55 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             }
         )
 
-    def capture(self, camera: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    def capture(
+        self, camera: str
+    ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
         """Acquire aligned RGB-D frame from RealSense + hand-eye extrinsic in panda_link0."""
         raw_key = self._camera_raw_keys[camera]
-        frames, depths = self.env.get_live_camera_observation()
-        meta_all = self.env.get_camera_metadata()
+        if self._obs_accepts_key:
+            frames, depths = self.env.get_live_camera_observation(
+                requested_key=raw_key
+            )
+        else:
+            frames, depths = self.env.get_live_camera_observation()
+        meta_all = self.env.get_camera_metadata() or {}
+        if isinstance(meta_all.get("raw_cameras"), Mapping) and raw_key in meta_all[
+            "raw_cameras"
+        ]:
+            cam_meta = dict(meta_all["raw_cameras"][raw_key])
+        elif isinstance(meta_all.get("cameras"), Mapping) and raw_key in meta_all[
+            "cameras"
+        ]:
+            cam_meta = dict(meta_all["cameras"][raw_key])
+        else:
+            cam_meta = dict(meta_all.get(raw_key) or {})
+
         rgb = np.asarray(frames[raw_key], dtype=np.uint8)
+        if raw_key not in depths or depths[raw_key] is None:
+            return rgb, None, {"env_steps": self.env_steps}
+
         depth_raw = np.asarray(depths[raw_key], dtype=np.float32)
-        cam_meta = meta_all.get(raw_key, {})
         depth_scale = float(cam_meta.get("depth_scale", 1.0))
         depth_m = depth_raw * depth_scale if depth_raw.max() > 20.0 else depth_raw
         depth_m = np.where(np.isfinite(depth_m) & (depth_m > 0.01), depth_m, np.nan)
 
         if camera in self._ext_cal:
             t_cal = self._ext_cal[camera]
-            cam2world = (
-                self._read_flange_matrix() @ t_cal if camera == "wrist" else t_cal
-            )
+            if camera == "wrist":
+                parent_mat = resolve_eye_on_hand_parent_matrix(
+                    self._read_o_t_ee_matrix(),
+                    self._read_opening(),
+                    self.robotiq,
+                    self._ext_cal_frame.get("wrist", "o_t_ee"),
+                )
+                cam2world = parent_mat @ t_cal
+            else:
+                base_from_right = getattr(self.env, "base_from_right_base", None)
+                cam2world = (
+                    np.asarray(base_from_right, dtype=np.float64) @ t_cal
+                    if base_from_right is not None
+                    else t_cal
+                )
         elif cam_meta.get("extrinsic_cam2base") is not None:
             cam2world = np.asarray(cam_meta["extrinsic_cam2base"], dtype=np.float64)
         else:
