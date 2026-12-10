@@ -537,3 +537,43 @@ def debiased_tabletop_object_center(
                 dtype=np.float64,
             )
     return np.median(pts, axis=0)
+
+
+_RZ_PI = np.diag([-1.0, -1.0, 1.0])
+
+
+def resolve_parallel_jaw_orientation(
+    current_rot_gen: np.ndarray,
+    target_rot_gen: np.ndarray,
+    *,
+    q7_rad: float | None = None,
+    q7_soft_limit: float = 2.40,
+) -> np.ndarray:
+    """Resolve 180-deg parallel-jaw symmetry about the TCP approach axis (``+Z_tool``).
+
+    A symmetric 2-finger parallel-jaw gripper (Robotiq 2F-85 / Franka Hand) has
+    identical finger-pad geometry under a 180-deg flip around ``+Z_tool``
+    (``target_rot_gen @ diag(-1, -1, 1)``). On a physical FR3 arm whose home
+    wrist joint sits near ``q7 ≈ ±1.56 rad`` (hard limit ``±2.8973 rad``),
+    commanding a ~180-deg yaw target drives ``q7`` past its mechanical stop and
+    triggers a ``libfranka`` ``joint_velocity_violation`` reflex, whereas the
+    180-deg equivalent jaw orientation is a few degrees away and keeps ``q7``
+    safely within joint limits.
+    """
+    cur = np.asarray(current_rot_gen, dtype=np.float64).reshape(3, 3)
+    cand0 = np.asarray(target_rot_gen, dtype=np.float64).reshape(3, 3)
+    cand1 = cand0 @ _RZ_PI
+    rv0 = Rotation.from_matrix(cur.T @ cand0).as_rotvec()
+    rv1 = Rotation.from_matrix(cur.T @ cand1).as_rotvec()
+    ang0 = float(np.linalg.norm(rv0))
+    ang1 = float(np.linalg.norm(rv1))
+    if q7_rad is not None and np.isfinite(q7_rad):
+        viol0 = max(0.0, abs(float(q7_rad) + float(rv0[2])) - float(q7_soft_limit))
+        viol1 = max(0.0, abs(float(q7_rad) + float(rv1[2])) - float(q7_soft_limit))
+        if viol1 < viol0 - 1e-3:
+            return cand1.copy()
+        if viol0 < viol1 - 1e-3:
+            return cand0.copy()
+    if ang0 > 2.094 and ang1 + 0.15 < ang0:
+        return cand1.copy()
+    return cand0.copy()
