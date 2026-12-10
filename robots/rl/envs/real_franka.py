@@ -37,6 +37,7 @@ from robots.rl.envs.real_franka_common import (
     SafetyConfig,
     load_easy_handeye_entry,
     matrix_to_pose_xyzw,
+    normalize_realsense_depth_m,
     o_t_ee_to_flange_matrix,
     o_t_ee_to_tcp_pose,
     pose_xyzw_to_matrix,
@@ -440,10 +441,11 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         if raw_key not in depths or depths[raw_key] is None:
             return rgb, None, {"env_steps": self.env_steps}
 
-        depth_raw = np.asarray(depths[raw_key], dtype=np.float32)
-        depth_scale = float(cam_meta.get("depth_scale", 1.0))
-        depth_m = depth_raw * depth_scale if depth_raw.max() > 20.0 else depth_raw
-        depth_m = np.where(np.isfinite(depth_m) & (depth_m > 0.01), depth_m, np.nan)
+        depth_m = normalize_realsense_depth_m(
+            depths[raw_key],
+            depth_scale=float(cam_meta.get("depth_scale", 1.0)),
+            depth_unit=cam_meta.get("depth_unit"),
+        )
 
         if camera in self._ext_cal:
             t_cal = self._ext_cal[camera]

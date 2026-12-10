@@ -36,6 +36,7 @@ from robots.rl.envs.real_franka_common import (
     compute_dual_franka_coordinates,
     load_easy_handeye_entry,
     matrix_to_pose_xyzw,
+    normalize_realsense_depth_m,
     o_t_ee_to_tcp_pose,
     parse_relative_transform,
     pose_xyzw_to_matrix,
@@ -455,11 +456,12 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
         if raw_key not in raw_depths or raw_depths[raw_key] is None:
             return rgb, None, {"env_steps": self.env_steps}
 
-        depth_raw = np.asarray(raw_depths[raw_key], dtype=np.float32)
         cam_meta = (snap.get("camera_meta") or {}).get(raw_key, {})
-        depth_scale = float(cam_meta.get("depth_scale", 1.0))
-        depth_m = depth_raw * depth_scale if depth_raw.max() > 20.0 else depth_raw
-        depth_m = np.where(np.isfinite(depth_m) & (depth_m > 0.01), depth_m, np.nan)
+        depth_m = normalize_realsense_depth_m(
+            raw_depths[raw_key],
+            depth_scale=float(cam_meta.get("depth_scale", 1.0)),
+            depth_unit=cam_meta.get("depth_unit"),
+        )
 
         if camera not in self._ext_cal:
             return rgb, None, {"env_steps": self.env_steps}
