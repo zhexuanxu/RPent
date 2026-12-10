@@ -118,12 +118,26 @@ class FrankaEnvClient(BaseEnvClient):
         self._remember_states(result.get("states"))
         return result
 
-    def move_pose(self, target_pose_xyzw: np.ndarray | list[float]) -> dict[str, Any]:
+    def move_pose(
+        self,
+        target_pose_xyzw: np.ndarray | list[float],
+        *,
+        pos_tolerance_m: float | None = None,
+        rot_tolerance_rad: float | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        kw: dict[str, Any] = {
+            "target_pose_xyzw": np.asarray(target_pose_xyzw, dtype=np.float32)
+        }
+        if pos_tolerance_m is not None:
+            kw["pos_tolerance_m"] = float(pos_tolerance_m)
+        if rot_tolerance_rad is not None:
+            kw["rot_tolerance_rad"] = float(rot_tolerance_rad)
+        if timeout_s is not None:
+            kw["timeout_s"] = float(timeout_s)
         result = self._client.call(
             "env.move_pose",
-            kwargs={
-                "target_pose_xyzw": np.asarray(target_pose_xyzw, dtype=np.float32)
-            },
+            kwargs=kw,
             timeout_s=self._TIMEOUT_S["env.move_pose"],
         )
         self._remember_states(result.get("states"))

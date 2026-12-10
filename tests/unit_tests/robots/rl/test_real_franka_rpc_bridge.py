@@ -28,6 +28,7 @@ from scipy.spatial.transform import Rotation
 from robots.dual_franka.env_server import DualFrankaEnvFacade
 from robots.rl.envs.real_franka_common import (
     RobotiqGeometryConfig,
+    debiased_tabletop_object_center,
     infer_handeye_effector_frame,
     matrix_to_pose_xyzw,
     o_t_ee_to_flange_matrix,
@@ -498,3 +499,164 @@ def test_parse_inline_qwen35_and_json_tool_calls():
     )
     assert bad_calls == []
     assert bad_err == "unclosed_tool_call"
+
+
+def test_oblique_tabletop_debiased_center_and_soft_impedance_pitch_hold(tmp_path: Path):
+    # 1) Simulate a 5cm orange cube [X in 0.44..0.49, Y in 0.05..0.10, Z in -0.06..-0.01]
+    # viewed obliquely from X < 0 so 1600 points lie on the front X=0.441 vertical wall
+    # and 1400 points lie across the top Z=-0.011 horizontal face.
+    rng = np.random.default_rng(42)
+    front_wall = np.column_stack(
+        [
+            rng.normal(0.441, 0.0015, 1600),
+            rng.uniform(0.050, 0.100, 1600),
+            rng.uniform(-0.058, -0.012, 1600),
+        ]
+    )
+    top_face = np.column_stack(
+        [
+            rng.uniform(0.440, 0.490, 1400),
+            rng.uniform(0.050, 0.100, 1400),
+            rng.normal(-0.011, 0.0015, 1400),
+        ]
+    )
+    cube_pts = np.vstack([front_wall, top_face])
+    naive_med = np.median(cube_pts, axis=0)
+    debiased = debiased_tabletop_object_center(cube_pts, table_z_m=-0.060)
+    assert naive_med[0] < 0.446  # Naive median pulled >1.9cm toward -X front wall!
+    assert debiased is not None
+    assert debiased[0] == pytest.approx(0.465, abs=0.004)
+    assert debiased[1] == pytest.approx(0.075, abs=0.004)
+    # Z stays at mid-height for stable grasping rather than skimming top_z
+    assert -0.040 < debiased[2] < -0.015
+
+    # Flat white plate (1cm tall on -0.06m table) must keep median unchanged
+    plate_pts = np.column_stack(
+        [
+            rng.uniform(0.41, 0.55, 800),
+            rng.uniform(-0.20, -0.06, 800),
+            rng.uniform(-0.059, -0.050, 800),
+        ]
+    )
+    plate_c = debiased_tabletop_object_center(plate_pts, table_z_m=-0.060)
+    np.testing.assert_allclose(plate_c, np.median(plate_pts, axis=0), atol=1e-6)
+
+    # 2) Verify soft-impedance single-pass RPC move_pose + _commanded_rot_gen pitch hold!
+    class _SoftImpedanceBackend(_FakeDualFrankaRpcServerBackend):
+        def __init__(self) -> None:
+            super().__init__(legacy_only=False)
+            self.commanded_right_quats: list[np.ndarray] = []
+
+        def move_pose(
+            self,
+            arm: str,
+            target_pose_xyzw: Any,
+            *,
+            pos_tolerance_m: float | None = None,
+            rot_tolerance_rad: float | None = None,
+            timeout_s: float | None = None,
+        ) -> dict[str, Any]:
+            del pos_tolerance_m, rot_tolerance_rad, timeout_s
+            tgt = np.asarray(target_pose_xyzw, dtype=np.float64).reshape(7)
+            if arm == "right":
+                self.commanded_right_quats.append(tgt[3:7].copy())
+                self.right_moves += 1
+                # Simulate FR3 K_r=40 Nm/rad steady-state +0.075 rad (4.3 deg) pitch sag & 5mm pos lag:
+                sag = Rotation.from_euler("xyz", [0.0, 0.075, 0.0])
+                actual_rot = sag * Rotation.from_quat(tgt[3:7])
+                self.right_pose_rb[:3] = tgt[:3] + np.array([-0.005, 0.0, 0.0])
+                self.right_pose_rb[3:7] = actual_rot.as_quat()
+            return {
+                "ok": True,
+                "steps_used": 1,
+                "robot_state": self.get_robot_state(),
+            }
+
+    t_base_cam = np.eye(4, dtype=np.float64)
+    t_wrist = np.eye(4, dtype=np.float64)
+    base_yaml = tmp_path / "b.yaml"
+    lw_yaml = tmp_path / "lw.yaml"
+    rw_yaml = tmp_path / "rw.yaml"
+    _write_handeye_yaml(base_yaml, t_base_cam, "right_ee_O_T_EE")
+    _write_handeye_yaml(lw_yaml, t_wrist, "left_ee_O_T_EE")
+    _write_handeye_yaml(rw_yaml, t_wrist, "right_ee_O_T_EE")
+    rig_yaml = tmp_path / "rig_soft.yaml"
+    rig_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "robot": {
+                    "single_node": True,
+                    "arms": {
+                        "left": {"ip": "172.16.0.2", "gripper": {"type": "robotiq"}},
+                        "right": {"ip": "172.16.0.3", "gripper": {"type": "robotiq"}},
+                    },
+                },
+                "cameras": {
+                    "main": "right_wrist_0_rgb",
+                    "observation": {
+                        "base": [{"serial": "111"}],
+                        "left_wrist": [{"serial": "222"}],
+                        "right_wrist": [{"serial": "333"}],
+                    },
+                },
+                "perception": {
+                    "calibration": {
+                        "base_camera": str(base_yaml),
+                        "left_wrist_camera": str(lw_yaml),
+                        "right_wrist_camera": str(rw_yaml),
+                    },
+                    "projection_views": {
+                        "base": {"raw_key": "base_0_rgb", "calibration_key": "base_camera"},
+                        "left_wrist": {"raw_key": "left_wrist_0_rgb", "calibration_key": "left_wrist_camera"},
+                        "right_wrist": {"raw_key": "right_wrist_0_rgb", "calibration_key": "right_wrist_camera"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    soft_backend = _SoftImpedanceBackend()
+    facade = DualFrankaEnvFacade(soft_backend)
+    server = HttpRpcServer(("127.0.0.1", 0), facade._dispatch)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        cfg = resolve_rl_franka_config(
+            yaml.safe_load(rig_yaml.read_text(encoding="utf-8")),
+            config_path=rig_yaml,
+            mode_override="single",
+            active_arm_override="right",
+            env_endpoint_override=f"http://{host}:{port}",
+        )
+        tk = build_toolkit_from_config(
+            cfg, task="soft impedance test", dry_run=False, confirm_override=False
+        )
+        _ = tk.initial_observation()
+        # Batch with hover (explicit rpy) -> descend (omitted rpy!):
+        # Must NOT stall for 16 steps on 0.075 rad sag, AND descend must send the SAME
+        # commanded orientation quaternion instead of ratcheting +0.075 -> +0.150 rad!
+        res = tk.execute_tool(
+            "execute_actions",
+            {
+                "actions": [
+                    {
+                        "action": "move_to",
+                        "xyz": [46.5, 7.5, 15.0],
+                        "orientation_rpy": [3.1416, 0.0, 0.0],
+                    },
+                    {"action": "move_to", "xyz": [46.5, 7.5, -1.5]},
+                ]
+            },
+        )
+        assert res.data["executed_count"] == 2
+        assert res.data["results"][0]["status"] == "reached"
+        assert res.data["results"][1]["status"] == "reached"
+        assert soft_backend.right_moves == 2  # Exactly 1 RPC move_pose per waypoint!
+        q0, q1 = soft_backend.commanded_right_quats
+        assert abs(float(np.dot(q0, q1))) > 0.999999  # Zero pitch droop accumulation!
+        tk.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

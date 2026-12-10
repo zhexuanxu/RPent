@@ -448,8 +448,26 @@ def _create_worker_class():
                 "robot_state": self.get_robot_state(),
             }
 
-        def move_pose(self, target_pose_xyzw: Any) -> dict[str, Any]:
+        def move_pose(
+            self,
+            target_pose_xyzw: Any,
+            *,
+            pos_tolerance_m: float | None = None,
+            rot_tolerance_rad: float | None = None,
+            timeout_s: float | None = None,
+        ) -> dict[str, Any]:
             target = np.asarray(target_pose_xyzw, dtype=np.float64).reshape(7)
+            pos_tol = (
+                float(pos_tolerance_m)
+                if pos_tolerance_m is not None
+                else max(float(self.controller["move_tolerance_m"]), 0.011)
+            )
+            rot_tol = (
+                float(rot_tolerance_rad)
+                if rot_tolerance_rad is not None
+                else max(float(self.controller["rotate_tolerance_rad"]), 0.11)
+            )
+            move_timeout = float(timeout_s) if timeout_s is not None else 6.5
             raw = self._raw_rlinf_env()
             if not getattr(raw.config, "is_dummy", False) and callable(
                 getattr(raw, "_read_robot", None)
@@ -457,35 +475,59 @@ def _create_worker_class():
                 raw._franka_state = raw._read_robot()
             start = self._raw_tcp_pose().astype(np.float64)
             target_rot = Rotation.from_quat(target[3:7])
-            start_rot = Rotation.from_quat(start[3:7])
-            rot_err_start = float((target_rot * start_rot.inv()).magnitude())
-            steps_used = 0
+            max_pos_step = float(self.action_scale[0])
+            max_rot_step = float(self.action_scale[1])
+            deadline = time.time() + move_timeout
+            max_iterations = 80
+            iterations = 0
             states: Any = None
-            if rot_err_start > self.controller["rotate_tolerance_rad"]:
-                delta_rpy = (target_rot * start_rot.inv()).as_euler("xyz")
-                r_res = self.rotate_delta(delta_rpy)
-                steps_used += int(r_res.get("steps_used", 0))
-                states = r_res.get("states")
-            cur_after_rot = self._raw_tcp_pose().astype(np.float64)
-            pos_delta = target[:3] - cur_after_rot[:3]
-            if float(np.linalg.norm(pos_delta)) > self.controller["move_tolerance_m"]:
-                m_res = self.move_delta(pos_delta)
-                steps_used += int(m_res.get("steps_used", 0))
-                states = m_res.get("states")
+            settle_history: list[tuple[float, float]] = []
+
+            while iterations < max_iterations and time.time() < deadline:
+                cur = self._raw_tcp_pose().astype(np.float64)
+                cur_rot = Rotation.from_quat(cur[3:7])
+                rem_xyz = target[:3] - cur[:3]
+                pos_err = float(np.linalg.norm(rem_xyz))
+                rotvec_base = (target_rot * cur_rot.inv()).as_rotvec()
+                rot_err = float(np.linalg.norm(rotvec_base))
+                if pos_err <= pos_tol and rot_err <= rot_tol:
+                    break
+                settle_history.append((pos_err, rot_err))
+                if len(settle_history) >= 8:
+                    prev_pos, prev_rot = settle_history[-8]
+                    if (
+                        pos_err < 3.0 * max_pos_step
+                        and rot_err < 3.0 * max_rot_step
+                        and (prev_pos - pos_err) < 0.0015
+                        and (prev_rot - rot_err) < 0.008
+                    ):
+                        break
+                step_xyz = np.clip(rem_xyz, -max_pos_step, max_pos_step).astype(
+                    np.float32
+                )
+                if rot_err > max_rot_step:
+                    rotvec_base = rotvec_base * (max_rot_step / rot_err)
+                step_rpy = (
+                    Rotation.from_rotvec(rotvec_base)
+                    .as_euler("xyz")
+                    .astype(np.float32)
+                )
+                states = self._step_delta(step_xyz, step_rpy, frame="base")
+                iterations += 1
+
             final = self._raw_tcp_pose().astype(np.float64)
             pos_err = float(np.linalg.norm(target[:3] - final[:3]))
-            rot_err = float((target_rot * Rotation.from_quat(final[3:7]).inv()).magnitude())
+            rot_err = float(
+                (target_rot * Rotation.from_quat(final[3:7]).inv()).magnitude()
+            )
             return {
-                "ok": (
-                    pos_err <= self.controller["move_tolerance_m"]
-                    and rot_err <= self.controller["rotate_tolerance_rad"]
-                ),
+                "ok": pos_err <= pos_tol and rot_err <= rot_tol,
                 "start_tcp_pose": start.tolist(),
                 "final_tcp_pose": final.tolist(),
                 "target_tcp_pose": target.tolist(),
                 "final_error_m": pos_err,
                 "final_error_rad": rot_err,
-                "steps_used": steps_used,
+                "steps_used": iterations,
                 "robot_state": self.get_robot_state(),
                 "states": states,
             }
