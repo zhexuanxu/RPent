@@ -961,9 +961,13 @@ def _create_worker_class():
                 if rot_tolerance_rad is not None
                 else max(float(self.controller["rotate_tolerance_rad"]), 0.11)
             )
-            move_timeout = float(timeout_s) if timeout_s is not None else 6.5
-            max_step_m = max(float(self.controller["move_max_step_m"]), 0.025)
-            max_step_rad = max(float(self.controller["rotate_max_step_rad"]), 0.14)
+            base_timeout = float(timeout_s) if timeout_s is not None else 6.5
+            max_step_m = min(float(self.controller["move_max_step_m"]), 0.015)
+            max_step_rad = min(float(self.controller["rotate_max_step_rad"]), 0.055)
+            try:
+                is_dummy = bool(getattr(self._raw_rlinf_env().config, "is_dummy", True))
+            except Exception:
+                is_dummy = True
 
             self._refresh_robot_state()
             hold_left, hold_right = self._arm_poses()
@@ -978,6 +982,7 @@ def _create_worker_class():
                 int(np.ceil(total_dist / max_step_m)),
                 int(np.ceil(total_angle / max_step_rad)),
             )
+            move_timeout = max(base_timeout, 0.12 * ref_steps + 3.0)
             slerp = (
                 Slerp([0.0, 1.0], Rotation.concatenate([start_rot, target_rot]))
                 if total_angle > 1e-5
@@ -1023,7 +1028,12 @@ def _create_worker_class():
                 action[base + 3 : base + 9] = _matrix_to_rot6d(
                     Rotation.from_quat(next_local[3:]).as_matrix()
                 )
+                t_step = time.time()
                 self.env.step(action[None, :], auto_reset=False)
+                if not is_dummy:
+                    rem_dt = 0.08 - (time.time() - t_step)
+                    if rem_dt > 0.0:
+                        time.sleep(rem_dt)
                 iterations += 1
 
             self._refresh_robot_state()
