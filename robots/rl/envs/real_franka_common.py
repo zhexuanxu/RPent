@@ -466,3 +466,38 @@ def cli_confirm_move(
         .lower()
     )
     return ans in {"", "y", "yes"}
+
+
+def normalize_realsense_depth_m(
+    depth_raw: np.ndarray,
+    *,
+    depth_scale: float = 1.0,
+    depth_unit: str | None = None,
+    min_valid_m: float = 0.05,
+    max_valid_m: float = 5.0,
+) -> np.ndarray:
+    """Convert a RealSense depth map into clean float32 metres with [min_valid_m, max_valid_m] masking.
+
+    Prevents ``0xFFFF`` (``65535 * 0.001 = 65.535 m``) saturated RealSense pixels in
+    already-scaled float32 metre maps from triggering a double ``* depth_scale`` division,
+    and masks out-of-range / sentinel pixels to ``NaN``.
+    """
+    raw = np.asarray(depth_raw)
+    unit = str(depth_unit or "").strip().lower()
+    raw_f = raw.astype(np.float32, copy=False)
+    if unit in {"m", "meter", "meters", "metre", "metres"}:
+        depth_m = raw_f
+    elif np.issubdtype(raw.dtype, np.integer) and depth_scale != 1.0:
+        valid_int = (raw > 0) & (raw < 65535)
+        depth_m = np.where(valid_int, raw_f * float(depth_scale), np.nan)
+    else:
+        pos = raw_f[np.isfinite(raw_f) & (raw_f > 0.0)]
+        is_unscaled = (
+            depth_scale != 1.0 and pos.size > 0 and float(np.median(pos)) > 20.0
+        )
+        depth_m = raw_f * float(depth_scale) if is_unscaled else raw_f
+    return np.where(
+        np.isfinite(depth_m) & (depth_m >= min_valid_m) & (depth_m <= max_valid_m),
+        depth_m,
+        np.nan,
+    ).astype(np.float32)

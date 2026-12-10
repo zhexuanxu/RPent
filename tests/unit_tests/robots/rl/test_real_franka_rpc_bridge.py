@@ -120,6 +120,9 @@ class _FakeDualFrankaRpcServerBackend:
         self.obs_calls += 1
         rgb = np.full((480, 640, 3), 128, dtype=np.uint8)
         depth = np.full((480, 640), 0.75, dtype=np.float32)
+        rw_depth = depth.copy()
+        # Simulate RealSense D435i 0xFFFF sentinel already scaled to 65.535 m:
+        rw_depth[0, 0] = 65.535
         return {
             "states": np.zeros(20, dtype=np.float32),
             "raw_camera_frames": {
@@ -130,12 +133,12 @@ class _FakeDualFrankaRpcServerBackend:
             "raw_camera_depths": {
                 "base_0_rgb": depth,
                 "left_wrist_0_rgb": depth.copy(),
-                "right_wrist_0_rgb": depth.copy(),
+                "right_wrist_0_rgb": rw_depth,
             },
         }
 
     def get_camera_meta(self) -> dict[str, Any]:
-        entry = {"intrinsic_K": self.intrinsic, "depth_scale": 1.0}
+        entry = {"intrinsic_K": self.intrinsic, "depth_scale": 0.001, "depth_unit": "m"}
         return {
             "base_0_rgb": dict(entry),
             "left_wrist_0_rgb": dict(entry),
