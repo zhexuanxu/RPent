@@ -13,20 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Zero-shot RL-v2 deployment runner for real single/dual Franka + Robotiq 2F-85.
+"""Zero-shot RL-v2 deployment runner for real single/dual Franka (harness-v2-rl workflow).
 
-Connects an OpenAI-compatible VLM server (e.g. SGLang serving Qwen3.5-27B) and
-the SAM3 segmentation service to ``RealFrankaRLPrimitives`` (2x RealSense RGB-D)
-or ``RealDualFrankaRLPrimitives`` (3x RealSense RGB-D) using the exact same
-``RLToolkit``, ``EpisodeConversation``, system prompt, and centimetre tool schema
-used during 6-env simulation RL.
-
-Episode termination on real hardware:
-  - Operator terminal command at any time: type ``s`` + Enter (mark success),
-    ``f`` + Enter (mark failure), or press Ctrl+C (emergency stop).
-  - Hard turn cap via ``--max-turns`` (no ``finish`` tool is exposed to the VLM).
-  - Optional interactive ``--confirm-before-move`` guardrail prints every target
-    TCP pose before motion and requires operator ``y`` confirmation.
+Preserves 100% single-tool-per-turn protocol parity with the online RL workflow
+that trained the Stage 1 (60-step) and Stage 2 (120-step) checkpoints:
+  - Single tool call per assistant reply (``conv.validate_or_retry`` with
+    ``output_retries = 0`` reset after every valid tool call);
+  - ``RLinf``-identical ``Qwen35ToolCallParser`` inline ``<tool_call><function=...>``
+    fallback when SGLang is launched without ``--tool-call-parser``;
+  - Direct loading of existing ``robots/{franka,dual_franka}/config/*.yaml``
+    (e.g. ``rig.yaml``) as well as ``robots/rl/configs/real_franka_*.yaml``;
+  - Dual-arm mount-midpoint General Frame (``--mode dual``) AND single-arm
+    ``panda_link0`` General Frame on a dual-arm RPC server (``--mode single
+    --active-arm right|left``) or native single-arm ``franka.env_server``.
 """
 
 from __future__ import annotations
@@ -34,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -50,17 +50,123 @@ from robots.rl.envs.real_franka_common import (
     SafetyConfig,
     cli_confirm_move,
 )
+from robots.rl.envs.real_franka_rpc import (
+    build_rpc_franka_backend,
+    resolve_rl_franka_config,
+)
 from robots.rl.protocol.conversation import (
     CompactionConfig,
     EpisodeConversation,
-    retry_message,
 )
-from robots.rl.sft.llm_client import split_inline_thinking
+from robots.rl.sft.llm_client import detect_provider, split_inline_thinking
 from robots.rl.sft.rollout import _normalize_tool_calls_for_turn
 from robots.rl.toolkit import RLToolkit, openai_tool_schemas, render_prompts
 from rpent.utils.logging import get_logger
 
 logger = get_logger("real_franka_runner")
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_FUNCTION_RE = re.compile(r"\s*<function=([^<>\s]+)>(.*?)</function>\s*", re.DOTALL)
+_PARAM_RE = re.compile(r"\s*<parameter=([^<>\s]+)>(.*?)</parameter>", re.DOTALL)
+
+
+def _coerce_qwen35_arg(value: str, schema: dict[str, Any]) -> Any:
+    """Mirror RLinf ``Qwen35ToolCallParser._argument`` without permissive coercion."""
+    value = value.removeprefix("\n").removesuffix("\n")
+    types = schema.get("type", [])
+    if isinstance(types, str):
+        types = [types]
+    for key in ("anyOf", "oneOf"):
+        for branch in schema.get(key, []):
+            kind = branch.get("type")
+            if isinstance(kind, str):
+                types = [*types, kind]
+    if "null" in types and value in {"null", "None"}:
+        return None
+    if not types or "string" in types:
+        return value
+    if "boolean" in types and value.lower() in {"true", "false"}:
+        return value.lower() == "true"
+    try:
+        parsed = json.loads(value)
+        json.dumps(parsed, allow_nan=False)
+        return parsed
+    except ValueError:
+        return value
+
+
+def parse_inline_tool_calls(
+    response_text: str | None,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, Any]], str | None]:
+    """Parse raw SGLang ``<tool_call>`` blocks when ``message.tool_calls`` is empty."""
+    if not response_text:
+        return "", [], None
+    matches = list(_TOOL_CALL_RE.finditer(response_text))
+    remainder = _TOOL_CALL_RE.sub("", response_text).strip()
+    if "<tool_call>" in remainder or "</tool_call>" in remainder:
+        return response_text, [], "unclosed_tool_call"
+    if not matches:
+        return response_text, [], None
+
+    schemas = {
+        t["function"]["name"]: t["function"].get("parameters", {})
+        for t in (tools or [])
+        if isinstance(t, dict)
+        and t.get("type") == "function"
+        and isinstance(t.get("function"), dict)
+    }
+    raw_calls: list[dict[str, Any]] = []
+    for match in matches:
+        inner = match.group(1)
+        fn_match = _FUNCTION_RE.fullmatch(inner)
+        if fn_match is not None:
+            name, body = fn_match.groups()
+            props = schemas.get(name, {}).get("properties", {})
+            arguments: dict[str, Any] = {}
+            pos = 0
+            while body[pos:].strip():
+                pm = _PARAM_RE.match(body, pos)
+                if pm is None:
+                    return response_text, [], "malformed_parameter_tag"
+                k, v = pm.groups()
+                if k in arguments:
+                    return response_text, [], "duplicate_parameter"
+                arguments[k] = _coerce_qwen35_arg(v, props.get(k, {}))
+                pos = pm.end()
+            raw_calls.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(arguments, ensure_ascii=False),
+                    },
+                }
+            )
+            continue
+
+        try:
+            parsed_json = json.loads(inner.strip())
+            if not isinstance(parsed_json, dict) or "name" not in parsed_json:
+                return response_text, [], "malformed_function_tag"
+            fn_name = str(parsed_json["name"])
+            fn_args = parsed_json.get("arguments", {})
+            args_str = (
+                fn_args
+                if isinstance(fn_args, str)
+                else json.dumps(fn_args, ensure_ascii=False)
+            )
+            raw_calls.append(
+                {
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": args_str},
+                }
+            )
+        except Exception:
+            return response_text, [], "malformed_function_tag"
+
+    return remainder, raw_calls, None
 
 
 class _OperatorMonitor:
@@ -105,7 +211,7 @@ class _OperatorMonitor:
 
 
 class _DryRunMockFrankaEnv:
-    """In-memory mock Franka/DualFranka driver matching FrankaEnv & DualFrankaTCPEnv APIs."""
+    """In-memory mock Franka/DualFranka driver matching RPC backend APIs."""
 
     def __init__(self, *, mode: str, task: str) -> None:
         self._mode = mode
@@ -129,7 +235,6 @@ class _DryRunMockFrankaEnv:
     def get_task_language(self) -> str:
         return self._task
 
-    # ---- Single-arm FrankaEnv API ----
     def get_tcp_pose(self) -> np.ndarray:
         return self._pose.copy()
 
@@ -148,19 +253,32 @@ class _DryRunMockFrankaEnv:
     def set_gripper_width(self, opening: float) -> None:
         self._grip = float(np.clip(opening, 0.0, 1.0))
 
-    def get_live_camera_observation(self) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    def get_live_camera_observation(
+        self, requested_key: str | None = None
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        del requested_key
         rgb = np.full((480, 640, 3), 120, dtype=np.uint8)
         depth = np.full((480, 640), 0.65, dtype=np.float32)
-        return (
-            {"third_person": rgb, "wrist_1": rgb.copy()},
-            {"third_person": depth, "wrist_1": depth.copy()},
+        keys = (
+            "third_person",
+            "wrist_1",
+            "base_0_rgb",
+            "left_wrist_0_rgb",
+            "right_wrist_0_rgb",
         )
+        return ({k: rgb.copy() for k in keys}, {k: depth.copy() for k in keys})
 
     def get_camera_metadata(self) -> dict[str, dict[str, Any]]:
         meta = {"intrinsic_K": self._intrinsic.tolist(), "depth_scale": 1.0}
-        return {"third_person": dict(meta), "wrist_1": dict(meta)}
+        keys = (
+            "third_person",
+            "wrist_1",
+            "base_0_rgb",
+            "left_wrist_0_rgb",
+            "right_wrist_0_rgb",
+        )
+        return {k: dict(meta) for k in keys}
 
-    # ---- Dual-arm DualFrankaTCPEnv API ----
     def get_arm_tcp_pose(self, arm: str) -> np.ndarray:
         return (self._left_pose if arm == "left" else self._right_pose).copy()
 
@@ -188,65 +306,36 @@ class _DryRunMockFrankaEnv:
         else:
             self._right_grip = val
 
-    def get_raw_camera_snapshot(self) -> dict[str, Any]:
+    def get_raw_camera_snapshot(
+        self, requested_key: str | None = None
+    ) -> dict[str, Any]:
+        del requested_key
         rgb = np.full((480, 640, 3), 120, dtype=np.uint8)
         depth = np.full((480, 640), 0.65, dtype=np.float32)
         meta = {"intrinsic_K": self._intrinsic.tolist(), "depth_scale": 1.0}
+        keys = (
+            "d455",
+            "left_wrist",
+            "right_wrist",
+            "base_0_rgb",
+            "left_wrist_0_rgb",
+            "right_wrist_0_rgb",
+        )
         return {
-            "raw_frames": {
-                "d455": rgb,
-                "left_wrist": rgb.copy(),
-                "right_wrist": rgb.copy(),
-            },
-            "raw_depths": {
-                "d455": depth,
-                "left_wrist": depth.copy(),
-                "right_wrist": depth.copy(),
-            },
-            "camera_meta": {
-                "d455": dict(meta),
-                "left_wrist": dict(meta),
-                "right_wrist": dict(meta),
-            },
+            "raw_frames": {k: rgb.copy() for k in keys},
+            "raw_depths": {k: depth.copy() for k in keys},
+            "camera_meta": {k: dict(meta) for k in keys},
         }
 
 
 def _build_hardware_env(cfg: dict[str, Any], *, task: str, dry_run: bool) -> Any:
     mode = str(cfg.get("mode", "single")).lower()
+    if mode not in {"single", "dual"}:
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'single' or 'dual'.")
     if dry_run:
         logger.warning("Running in --dry-run-mock mode (no physical robot motion).")
         return _DryRunMockFrankaEnv(mode=mode, task=task)
-
-    hw = cfg.get("hardware", {})
-    if mode == "single":
-        try:
-            from rlinf.envs.real.franka.base import (
-                FrankaEnv,  # type: ignore[import-not-found]
-            )
-        except ImportError as exc:
-            raise RuntimeError(
-                "Could not import rlinf.envs.real.franka.base.FrankaEnv. "
-                "Install the Franka real-robot stack (franky, pyrealsense2, rlinf) "
-                "or pass --dry-run-mock to test without hardware."
-            ) from exc
-        env = FrankaEnv(**hw)
-    elif mode == "dual":
-        try:
-            from rlinf.envs.real.franka.dual_franka_tcp import (  # type: ignore[import-not-found]
-                DualFrankaTCPEnv,
-            )
-        except ImportError as exc:
-            raise RuntimeError(
-                "Could not import rlinf.envs.real.franka.dual_franka_tcp.DualFrankaTCPEnv. "
-                "Install the Dual-Franka stack or pass --dry-run-mock to test without hardware."
-            ) from exc
-        env = DualFrankaTCPEnv(**hw)
-    else:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'single' or 'dual'.")
-
-    if not hasattr(env, "get_task_language"):
-        setattr(env, "get_task_language", lambda: task)
-    return env
+    return build_rpc_franka_backend(cfg, task=task)
 
 
 def _build_sam3_client(endpoint: str | None, timeout_s: float = 30.0) -> Any:
@@ -268,19 +357,35 @@ def _call_vlm(
     temperature: float,
     top_p: float,
     max_tokens: int,
+    thinking: bool = True,
+    top_k: int = -1,
+    provider: str = "auto",
     api_key: str | None = None,
 ) -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    resolved_provider = detect_provider(
+        provider,  # type: ignore[arg-type]
+        model_name=model_name,
+        model_urls=[model_url],
+        api_key=api_key,
+    )
     payload: dict[str, Any] = {
         "model": model_name,
         "messages": messages,
         "tools": tools,
+        "parallel_tool_calls": False,
         "temperature": temperature,
         "top_p": top_p,
         "max_tokens": max_tokens,
     }
+    if resolved_provider == "sglang":
+        payload["top_k"] = int(top_k)
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": bool(thinking),
+            "preserve_thinking": True,
+        }
     resp = client.post(
         f"{model_url.rstrip('/')}/chat/completions",
         headers=headers,
@@ -300,10 +405,13 @@ def build_toolkit_from_config(
     sam3_client: Any = None,
     env_override: Any = None,
 ) -> RLToolkit:
+    cfg = resolve_rl_franka_config(cfg)
     mode = str(cfg.get("mode", "single")).lower()
     env_name = "real_dual_franka" if mode == "dual" else "real_franka"
-    hw_env = env_override if env_override is not None else _build_hardware_env(
-        cfg, task=task, dry_run=dry_run
+    hw_env = (
+        env_override
+        if env_override is not None
+        else _build_hardware_env(cfg, task=task, dry_run=dry_run)
     )
     robotiq_cfg = RobotiqGeometryConfig.from_mapping(cfg.get("robotiq"))
     safety_cfg = SafetyConfig.from_mapping(cfg.get("safety"))
@@ -359,9 +467,17 @@ def build_toolkit_from_config(
         record_artifacts=output_dir is not None,
         image_size=int(inf.get("image_size", 512)),
         max_actions_per_call=int(inf.get("max_actions_per_call", 4)),
-        reasoning=True,
+        reasoning=bool(inf.get("thinking", True)),
         include_jaw_mm=bool(inf.get("include_jaw_mm", True)),
     )
+
+
+def _retry_or_stop(conv: EpisodeConversation, feedback: str) -> bool:
+    conv.output_retries += 1
+    if conv.output_retries <= conv.max_output_retries:
+        conv.append_retry_feedback(feedback)
+        return True
+    return False
 
 
 def run_real_episode(
@@ -369,13 +485,20 @@ def run_real_episode(
     *,
     task: str,
     dry_run: bool = False,
+    observe_only: bool = False,
     confirm_override: bool | None = None,
     max_turns_override: int | None = None,
     output_dir: Path | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
+    cfg = resolve_rl_franka_config(cfg)
     inf = cfg.get("inference", {})
     max_turns = int(max_turns_override or inf.get("max_turns", 40))
+    max_output_retries = int(inf.get("max_output_retries", 1))
+    thinking_enabled = bool(inf.get("thinking", True))
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
     toolkit = build_toolkit_from_config(
         cfg,
         task=task,
@@ -383,6 +506,7 @@ def run_real_episode(
         confirm_override=confirm_override,
         output_dir=output_dir,
     )
+    hw_env = toolkit._primitives.env
     sys_prompt, usr_msg = render_prompts(
         toolkit.environment,
         reasoning=toolkit.reasoning,
@@ -391,36 +515,41 @@ def run_real_episode(
     )
     tools = openai_tool_schemas(toolkit.list_tools())
     init_obs = toolkit.initial_observation()
-    init_cameras = [
-        str(item["camera"]) for item in init_obs.data.get("images", [])
-    ]
+    init_cameras = [str(item["camera"]) for item in init_obs.data.get("images", [])]
     conv = EpisodeConversation(
         system_prompt=sys_prompt,
         user_message=usr_msg,
         initial_observation_text=init_obs.to_text(),
         tools=tools,
         environment=toolkit.environment,
+        max_output_retries=max_output_retries,
         initial_images=list(init_obs.images),
         initial_image_cameras=init_cameras,
         compaction=CompactionConfig(
             strategy="dynamic",
-            max_tokens=48000,
+            max_tokens=int(inf.get("compaction_max_tokens", 48000)),
             keep_messages=6,
             keep_recent_images=2,
             keep_recent_thinking=2,
         ),
     )
 
-    confirm_active = getattr(toolkit._primitives, "_confirm_move_fn", None) is not None
-    # Only spawn background stdin reader when interactive confirm is NOT using stdin.
-    monitor = _OperatorMonitor(enabled=not confirm_active)
+    confirm_active = (
+        getattr(toolkit._primitives, "_confirm_move_fn", None) is not None
+    )
+    monitor = _OperatorMonitor(enabled=(not confirm_active and not observe_only))
     monitor.start()
     print(
         f"[RealFranka] Started {toolkit.environment} | task={task!r} | "
-        f"max_turns={max_turns} | confirm_before_move={confirm_active}",
+        f"max_turns={max_turns} | confirm_before_move={confirm_active} | "
+        f"observe_only={observe_only}",
         flush=True,
     )
-    if not confirm_active:
+    print(
+        f"[RealFranka] Initial state (cm): {json.dumps(init_obs.data.get('state'))}",
+        flush=True,
+    )
+    if not confirm_active and not observe_only:
         print(
             "[RealFranka] Operator controls: type 's' + Enter (success), "
             "'f' + Enter (fail/stop), or Ctrl+C (abort).",
@@ -428,18 +557,22 @@ def run_real_episode(
         )
 
     started = time.perf_counter()
-    stop_reason = "max_turns"
+    stop_reason = "observe_only" if (observe_only and max_turns <= 0) else "max_turns"
     turns_run = 0
     try:
         with httpx.Client(timeout=300.0, trust_env=False) as client:
             for turn_idx in range(max_turns):
                 ev = monitor.poll()
                 if ev is not None:
-                    toolkit._primitives.mark_operator_complete(success=(ev == "success"))
+                    toolkit._primitives.mark_operator_complete(
+                        success=(ev == "success")
+                    )
                     stop_reason = f"operator_{ev}"
                     break
                 if toolkit._primitives.ended:
-                    stop_reason = "operator_complete" if toolkit.solved() else "truncated"
+                    stop_reason = (
+                        "operator_complete" if toolkit.solved() else "truncated"
+                    )
                     break
 
                 turns_run = turn_idx + 1
@@ -453,77 +586,124 @@ def run_real_episode(
                     tools=tools,
                     temperature=float(inf.get("temperature", 0.2)),
                     top_p=float(inf.get("top_p", 0.95)),
-                    max_tokens=int(inf.get("max_tokens", 4096)),
+                    max_tokens=int(inf.get("max_tokens", 8192)),
+                    thinking=thinking_enabled,
+                    top_k=int(inf.get("top_k", -1)),
+                    provider=str(inf.get("provider", "auto")),
                     api_key=api_key,
                 )
-                msg = resp["choices"][0]["message"]
-                raw_content = msg.get("content") or ""
-                reasoning = msg.get("reasoning_content")
-                if not reasoning and raw_content:
-                    reasoning, raw_content = split_inline_thinking(raw_content)
-                raw_calls = msg.get("tool_calls") or []
+                choice = resp["choices"][0]
+                msg = choice["message"]
+                finish_reason = choice.get("finish_reason")
+                clean_content, reasoning = split_inline_thinking(
+                    msg.get("content"), msg.get("reasoning_content")
+                )
+                raw_content = clean_content or ""
+                raw_calls = list(msg.get("tool_calls") or [])
+                inline_parse_err: str | None = None
+                if not raw_calls and raw_content:
+                    raw_content, raw_calls, inline_parse_err = parse_inline_tool_calls(
+                        raw_content, tools=tools
+                    )
                 wire_calls, parsed_calls = _normalize_tool_calls_for_turn(
                     raw_calls, turn_idx
                 )
+                if reasoning:
+                    preview = reasoning.replace("\n", " ")[:220]
+                    print(f"[Turn {turns_run} Think] {preview}...", flush=True)
+
                 conv.append_assistant(
                     content=raw_content,
                     reasoning_content=reasoning,
                     tool_calls=wire_calls or None,
                 )
+                if finish_reason == "length" and not parsed_calls:
+                    if _retry_or_stop(
+                        conv,
+                        "Your response hit max_tokens before emitting a complete tool call. "
+                        "Keep thinking concise and emit one valid tool call.",
+                    ):
+                        continue
+                    stop_reason = "response_truncated"
+                    break
+
                 if not parsed_calls:
-                    r_msg = retry_message(
-                        "No tool call was produced. Call view_env, segment, "
+                    feedback = (
+                        f"Malformed <tool_call> syntax ({inline_parse_err}). "
+                        "Call exactly one of view_env, segment, back_project, or execute_actions."
+                        if inline_parse_err is not None
+                        else "No tool call was produced. Call view_env, segment, "
                         "back_project, or execute_actions to continue."
                     )
-                    conv.messages.append(r_msg)
-                    if conv.record_history:
-                        conv.full_messages.append(r_msg)
-                    continue
+                    if _retry_or_stop(conv, feedback):
+                        continue
+                    stop_reason = (
+                        "tool_call_syntax"
+                        if inline_parse_err is not None
+                        else "planner_completed"
+                    )
+                    break
 
-                for call in parsed_calls:
-                    ev = monitor.poll()
-                    if ev is not None:
-                        toolkit._primitives.mark_operator_complete(
-                            success=(ev == "success")
-                        )
-                        stop_reason = f"operator_{ev}"
-                        break
-                    args = call["arguments"]
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args) if args.strip() else {}
-                        except json.JSONDecodeError as exc:
-                            conv.append_tool_result(
-                                tool_call_id=call["id"],
-                                tool_name=call["name"],
-                                text=json.dumps({"error": f"Invalid JSON: {exc}"}),
-                                images=[],
-                            )
-                            continue
+                err_kind, err_msg, args, should_retry = conv.validate_or_retry(
+                    parsed_calls
+                )
+                if err_kind is not None or args is None:
                     print(
-                        f"[Turn {turns_run}] tool={call['name']} args={json.dumps(args)}",
+                        f"[Turn {turns_run} ProtocolRetry] kind={err_kind} msg={err_msg}",
                         flush=True,
                     )
-                    tool_res = toolkit.execute_tool(call["name"], args)
-                    conv.append_tool_result(
-                        tool_call_id=call["id"],
-                        tool_name=call["name"],
-                        text=tool_res.to_text(),
-                        images=list(tool_res.images),
-                    )
-                    if toolkit._primitives.ended:
-                        stop_reason = (
-                            "operator_complete" if toolkit.solved() else "truncated"
-                        )
-                        break
-
-                if toolkit._primitives.ended or stop_reason.startswith("operator_"):
+                    if should_retry:
+                        continue
+                    stop_reason = err_kind or "tool_arguments"
                     break
+
+                call = parsed_calls[0]
+                if observe_only and call["name"] == "execute_actions":
+                    print(
+                        f"[Turn {turns_run} ObserveOnly] Halting before physical motion: "
+                        f"{json.dumps(call, ensure_ascii=False)}",
+                        flush=True,
+                    )
+                    stop_reason = "observe_only_before_action"
+                    break
+
+                ev = monitor.poll()
+                if ev is not None:
+                    toolkit._primitives.mark_operator_complete(
+                        success=(ev == "success")
+                    )
+                    stop_reason = f"operator_{ev}"
+                    break
+                print(
+                    f"[Turn {turns_run}] tool={call['name']} args={json.dumps(args)}",
+                    flush=True,
+                )
+                tool_res = toolkit.execute_tool(call["name"], args)
+                print(
+                    f"[Turn {turns_run} Result] {call['name']} -> {tool_res.to_text()[:260]}",
+                    flush=True,
+                )
+                conv.append_tool_result(
+                    tool_call_id=call["id"],
+                    tool_name=call["name"],
+                    text=tool_res.to_text(),
+                    images=list(tool_res.images),
+                )
+                if toolkit._primitives.ended:
+                    stop_reason = (
+                        "operator_complete" if toolkit.solved() else "truncated"
+                    )
+                    break
+
                 if confirm_active and sys.stdin.isatty():
-                    op = input(
-                        "[Operator] Enter=continue, 's'=mark success & finish, "
-                        "'f'=mark fail & finish: "
-                    ).strip().lower()
+                    op = (
+                        input(
+                            "[Operator] Enter=continue, 's'=mark success & finish, "
+                            "'f'=mark fail & finish: "
+                        )
+                        .strip()
+                        .lower()
+                    )
                     if op in {"s", "success"}:
                         toolkit._primitives.mark_operator_complete(success=True)
                         stop_reason = "operator_success"
@@ -538,9 +718,16 @@ def run_real_episode(
     finally:
         monitor.stop()
         toolkit.close()
+        close_hw = getattr(hw_env, "close", None)
+        if callable(close_hw):
+            try:
+                close_hw()
+            except Exception:
+                pass
 
     outcome = {
         "environment": toolkit.environment,
+        "model_name": str(inf.get("model_name", "")),
         "task": task,
         "success": bool(toolkit.solved()),
         "stop_reason": stop_reason,
@@ -548,6 +735,18 @@ def run_real_episode(
         "env_steps": toolkit._primitives.env_steps,
         "elapsed_s": round(time.perf_counter() - started, 2),
     }
+    if output_dir is not None:
+        (output_dir / "outcome.json").write_text(
+            json.dumps(outcome, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        (output_dir / "conversation.json").write_text(
+            json.dumps(
+                conv.wire_messages(inline_base64=False),
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
     print(f"[RealFranka] Finished: {json.dumps(outcome)}", flush=True)
     return outcome
 
@@ -556,12 +755,51 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run zero-shot RPent RL-v2 VLM agent on real single/dual Franka."
     )
-    parser.add_argument("--config", required=True, help="Path to Franka YAML config.")
-    parser.add_argument("--task", required=True, help="Natural language task instruction.")
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="Path to RL-v2 Franka YAML or robots/{franka,dual_franka}/config/rig.yaml.",
+    )
+    parser.add_argument(
+        "--task", required=True, help="Natural language task instruction."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["single", "dual"],
+        default=None,
+        help="Override single-arm vs dual-arm RL schema (e.g. run single-arm on dual rig).",
+    )
+    parser.add_argument(
+        "--active-arm",
+        choices=["left", "right"],
+        default=None,
+        help="Active arm ('left' or 'right') when running --mode single on a dual-arm rig.",
+    )
+    parser.add_argument(
+        "--env-endpoint",
+        default=None,
+        help="Connect to an already-running Franka/Dual-Franka RPC env_server (e.g. http://127.0.0.1:18081).",
+    )
+    parser.add_argument(
+        "--model-url",
+        default=None,
+        help="Override VLM OpenAI-compatible /v1 URL (e.g. http://127.0.0.1:30110/v1).",
+    )
+    parser.add_argument(
+        "--model-name",
+        default=None,
+        help="Override served model name (e.g. Qwen3.8-27B-Step60).",
+    )
+    parser.add_argument(
+        "--sam3-endpoint",
+        default=None,
+        help="Override SAM3 RPC server URL (e.g. http://127.0.0.1:44879).",
+    )
     parser.add_argument(
         "--output-dir", default=None, help="Directory to save RGB-D/step artifacts."
     )
     parser.add_argument("--max-turns", type=int, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--api-key", default=None)
     parser.add_argument(
         "--confirm-before-move",
@@ -577,6 +815,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable interactive move confirmation (autonomous motion).",
     )
     parser.add_argument(
+        "--observe-only",
+        action="store_true",
+        help="Allow read-only observation/segment/back_project turns but stop before physical execute_actions.",
+    )
+    parser.add_argument(
         "--dry-run-mock",
         action="store_true",
         help="Use mock in-memory Franka env instead of connecting to real hardware.",
@@ -586,12 +829,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
-    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    cfg_path = Path(args.config).expanduser().resolve()
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg = resolve_rl_franka_config(
+        raw_cfg,
+        config_path=cfg_path,
+        mode_override=args.mode,
+        active_arm_override=args.active_arm,
+        env_endpoint_override=args.env_endpoint,
+    )
+    inf = cfg.setdefault("inference", {})
+    if args.model_url:
+        inf["model_url"] = args.model_url
+    if args.model_name:
+        inf["model_name"] = args.model_name
+    if args.sam3_endpoint:
+        inf["sam3_endpoint"] = args.sam3_endpoint
+    if args.temperature is not None:
+        inf["temperature"] = float(args.temperature)
+
     out = Path(args.output_dir) if args.output_dir else None
     run_real_episode(
         cfg,
         task=args.task,
         dry_run=args.dry_run_mock,
+        observe_only=args.observe_only,
         confirm_override=args.confirm,
         max_turns_override=args.max_turns,
         output_dir=out,

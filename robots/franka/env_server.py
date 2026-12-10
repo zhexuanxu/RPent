@@ -45,6 +45,10 @@ class FrankaEnvFacade(BaseEnvFacade):
         "set_gripper",
         "chunk_step",
     )
+    _OPTIONAL_METHODS = (
+        "set_gripper_width",
+        "move_pose",
+    )
 
     def __init__(self, backend: Any) -> None:
         self._backend = backend
@@ -53,6 +57,10 @@ class FrankaEnvFacade(BaseEnvFacade):
     def _register_rpc(self) -> None:
         for name in self._METHODS:
             self._rpc[f"env.{name}"] = getattr(self._backend, name)
+        for name in self._OPTIONAL_METHODS:
+            method = getattr(self._backend, name, None)
+            if callable(method):
+                self._rpc[f"env.{name}"] = method
         self._readonly_methods.update(
             {
                 "env.get_env_meta",
@@ -114,6 +122,8 @@ def _create_worker_class():
                 "action_dim": self.action_dim,
                 "action_scale": self.action_scale.tolist(),
                 "use_relative_frame": self.use_relative_frame,
+                "supports_set_gripper_width": True,
+                "supports_move_pose": True,
             }
 
         def close_env(self) -> None:
@@ -191,6 +201,12 @@ def _create_worker_class():
                 ]
                 if extra_depths:
                     output["extra_view_depths"] = np.stack(extra_depths, axis=0)
+            raw_env = self._raw_rlinf_env()
+            raw_snap_fn = getattr(raw_env, "get_raw_camera_snapshot", None)
+            if callable(raw_snap_fn):
+                raw_snap = to_numpy_tree(raw_snap_fn())
+                output["raw_camera_frames"] = raw_snap.get("raw_frames", {})
+                output["raw_camera_depths"] = raw_snap.get("raw_depths", {})
             return output
 
         def _raw_state(self) -> Any:
@@ -199,9 +215,36 @@ def _create_worker_class():
         def _raw_tcp_pose(self) -> np.ndarray:
             return np.asarray(self._raw_state().tcp_pose, dtype=np.float32)
 
+        def _gripper_info(self) -> dict[str, float | bool | None]:
+            raw = self._raw_rlinf_env()
+            if getattr(raw.config, "is_dummy", False):
+                return {
+                    "gripper_open": None,
+                    "gripper_position": None,
+                    "gripper_max_width": 0.085,
+                }
+            ee = getattr(raw, "_end_effector", None)
+            if ee is None:
+                return {
+                    "gripper_open": None,
+                    "gripper_position": None,
+                    "gripper_max_width": 0.085,
+                }
+            return {
+                "gripper_open": bool(getattr(ee, "is_open", True)),
+                "gripper_position": float(getattr(ee, "position", 0.0)),
+                "gripper_max_width": float(getattr(ee, "max_width", 0.085) or 0.085),
+            }
+
         def get_robot_state(self) -> dict[str, Any]:
+            raw = self._raw_rlinf_env()
+            if not getattr(raw.config, "is_dummy", False) and callable(
+                getattr(raw, "_read_robot", None)
+            ):
+                raw._franka_state = raw._read_robot()
             return {
                 "raw_base_state": to_numpy_tree(self._raw_state()),
+                **self._gripper_info(),
                 "action_dim": self.action_dim,
                 "action_scale": self.action_scale.tolist(),
                 "use_relative_frame": self.use_relative_frame,
@@ -209,7 +252,11 @@ def _create_worker_class():
 
         def get_camera_meta(self) -> dict[str, Any] | None:
             try:
-                metadata = self._raw_rlinf_env().get_camera_metadata()
+                raw_env = self._raw_rlinf_env()
+                metadata = raw_env.get_camera_metadata()
+                raw_meta_fn = getattr(raw_env, "get_raw_camera_metadata", None)
+                if callable(raw_meta_fn):
+                    metadata["raw_cameras"] = raw_meta_fn()
             except Exception as exc:
                 return {"error": str(exc), "error_type": type(exc).__name__}
             metadata = to_numpy_tree(metadata)
@@ -368,6 +415,77 @@ def _create_worker_class():
                 "ok": reached,
                 "target_gripper_open": bool(open),
                 "steps_used": iterations,
+                "robot_state": self.get_robot_state(),
+                "states": states,
+            }
+
+        def set_gripper_width(self, *, width_m: float) -> dict[str, Any]:
+            raw = self._raw_rlinf_env()
+            ee = getattr(raw, "_end_effector", None)
+            if ee is None or not callable(getattr(ee, "move", None)):
+                return self.set_gripper(open=float(width_m) >= 0.04)
+            max_w = float(getattr(ee, "max_width", 0.085) or 0.085)
+            clamped = float(np.clip(width_m, 0.0, max_w))
+            if clamped <= 0.002 and callable(getattr(ee, "close", None)):
+                ee.close()
+            elif clamped >= max_w - 0.002 and callable(getattr(ee, "open", None)):
+                ee.open()
+            else:
+                ee.move(clamped)
+            time.sleep(max(float(self.controller["gripper_settle_s"]), 0.6))
+            if not getattr(raw.config, "is_dummy", False) and callable(
+                getattr(raw, "_read_robot", None)
+            ):
+                raw._franka_state = raw._read_robot()
+            ginfo = self._gripper_info()
+            measured = float(ginfo.get("gripper_position") or 0.0)
+            return {
+                "ok": abs(measured - clamped) <= max(0.01, 0.08 * max_w),
+                "target_width_m": clamped,
+                "gripper_position": measured,
+                "gripper_max_width": max_w,
+                "steps_used": 1,
+                "robot_state": self.get_robot_state(),
+            }
+
+        def move_pose(self, target_pose_xyzw: Any) -> dict[str, Any]:
+            target = np.asarray(target_pose_xyzw, dtype=np.float64).reshape(7)
+            raw = self._raw_rlinf_env()
+            if not getattr(raw.config, "is_dummy", False) and callable(
+                getattr(raw, "_read_robot", None)
+            ):
+                raw._franka_state = raw._read_robot()
+            start = self._raw_tcp_pose().astype(np.float64)
+            target_rot = Rotation.from_quat(target[3:7])
+            start_rot = Rotation.from_quat(start[3:7])
+            rot_err_start = float((target_rot * start_rot.inv()).magnitude())
+            steps_used = 0
+            states: Any = None
+            if rot_err_start > self.controller["rotate_tolerance_rad"]:
+                delta_rpy = (target_rot * start_rot.inv()).as_euler("xyz")
+                r_res = self.rotate_delta(delta_rpy)
+                steps_used += int(r_res.get("steps_used", 0))
+                states = r_res.get("states")
+            cur_after_rot = self._raw_tcp_pose().astype(np.float64)
+            pos_delta = target[:3] - cur_after_rot[:3]
+            if float(np.linalg.norm(pos_delta)) > self.controller["move_tolerance_m"]:
+                m_res = self.move_delta(pos_delta)
+                steps_used += int(m_res.get("steps_used", 0))
+                states = m_res.get("states")
+            final = self._raw_tcp_pose().astype(np.float64)
+            pos_err = float(np.linalg.norm(target[:3] - final[:3]))
+            rot_err = float((target_rot * Rotation.from_quat(final[3:7]).inv()).magnitude())
+            return {
+                "ok": (
+                    pos_err <= self.controller["move_tolerance_m"]
+                    and rot_err <= self.controller["rotate_tolerance_rad"]
+                ),
+                "start_tcp_pose": start.tolist(),
+                "final_tcp_pose": final.tolist(),
+                "target_tcp_pose": target.tolist(),
+                "final_error_m": pos_err,
+                "final_error_rad": rot_err,
+                "steps_used": steps_used,
                 "robot_state": self.get_robot_state(),
                 "states": states,
             }

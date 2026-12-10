@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared geometry, Robotiq 2F-85 kinematics, calibration, and safety helpers for real Franka."""
+"""Shared geometry, Robotiq/Franka-Hand kinematics, F_T_EE mapping, and safety helpers."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,20 +29,39 @@ from scipy.spatial.transform import Rotation
 from robots.rl.geometry import Coordinates, grasp_axes, mounting_calibration
 from rpent.utils.transforms import rotation_from_wxyz
 
+# Standard Franka Desk factory F_T_EE (T_link8_to_O_T_EE): +10.34 cm Z, -45 deg Z yaw.
+FRANKA_DEFAULT_F_T_EE_XYZ_M: tuple[float, float, float] = (0.0, 0.0, 0.1034)
+FRANKA_DEFAULT_F_T_EE_RPY_RAD: tuple[float, float, float] = (
+    0.0,
+    0.0,
+    -math.pi / 4.0,
+)
+
+EyeOnHandFrame = Literal["auto", "o_t_ee", "flange", "tcp"]
+
 
 @dataclass(frozen=True)
 class RobotiqGeometryConfig:
-    """Physical Robotiq 2F-85 mounting geometry expressed in the Franka flange frame.
+    """Physical gripper mounting geometry expressed in the Franka flange (``panda_link8``) frame.
 
-    Native Franka ``panda_hand`` / standard Robotiq 2F-85 mounting closes along
-    flange ``+Y`` while RPent's canonical tool frame closes along ``+X`` (90 deg Z
-    rotation). ``grasp_axes(closing_axis_in_flange, approach_axis_in_flange)``
-    constructs the exact flange-to-tool rotation automatically.
-
-    Robotiq 2F-85 uses a four-bar linkage whose inner contact pads shift ~2 cm
-    forward along ``+Z`` as the jaws close; ``pad_offset(opening)`` interpolates
-    linearly between ``pad_offset_closed_m`` (opening=0) and
-    ``pad_offset_open_m`` (opening=1).
+    Handles both:
+    1. ``F_T_EE`` (``T_link8_to_O_T_EE``): the end-effector offset configured in Franka
+       Desk that ``franky`` / ``libfranka`` reports as ``O_T_EE`` (``tcp_pose``).
+       - ``(0, 0, 0)`` / ``(0, 0, 0)`` when ``tcp_pose`` is raw flange ``panda_link8``
+         (or when ``pad_offset_*`` is already expressed relative to ``O_T_EE``).
+       - ``f_t_ee_preset: "franka_default"`` sets ``xyz=(0, 0, 0.1034)`` and
+         ``rpy=(0, 0, -pi/4)`` (factory FR3/Panda Desk setting), recovering exact
+         ``panda_link8`` pose before applying the physical gripper pad offset.
+    2. Flange-to-pad TCP geometry:
+       - ``closing_axis_in_flange`` / ``approach_axis_in_flange`` build
+         ``R_flange_from_tool`` via ``grasp_axes`` (RPent canonical tool frame:
+         ``+X`` jaw closing axis, ``+Z`` approach axis).
+       - ``pad_offset_open_m`` / ``pad_offset_closed_m`` interpolate the Robotiq
+         four-bar linkage inner contact-pad midpoint in ``panda_link8`` across
+         ``opening in [0, 1]``.
+    3. ``eye_on_hand_frame`` controls which frame eye-in-hand wrist camera YAMLs are
+       calibrated against (``"auto"`` inspects ``parameters.robot_effector_frame`` for
+       ``*O_T_EE`` / ``*_EE`` vs ``*link8`` / ``*flange*``, defaulting to ``"o_t_ee"``).
     """
 
     closing_axis_in_flange: tuple[float, float, float] = (0.0, 1.0, 0.0)
@@ -50,17 +70,31 @@ class RobotiqGeometryConfig:
     pad_offset_closed_m: tuple[float, float, float] = (0.0, 0.0, 0.165)
     max_jaw_mm: float = 85.0
     gripper_mode: Literal["continuous", "binary"] = "continuous"
+    f_t_ee_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    f_t_ee_rpy_rad: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    eye_on_hand_frame: EyeOnHandFrame = "auto"
 
     def tool_rotation(self) -> np.ndarray:
         """Return ``R_flange_from_tool`` (3x3) aligning RPent tool +X/+Z to hardware."""
         return grasp_axes(self.closing_axis_in_flange, self.approach_axis_in_flange)
 
     def pad_offset_in_flange(self, opening: float) -> np.ndarray:
-        """Return the inner contact-pad midpoint in the flange frame for ``opening`` in [0, 1]."""
+        """Return the inner contact-pad midpoint in ``panda_link8`` for ``opening`` in [0, 1]."""
         alpha = float(np.clip(opening, 0.0, 1.0))
         open_vec = np.asarray(self.pad_offset_open_m, dtype=np.float64)
         closed_vec = np.asarray(self.pad_offset_closed_m, dtype=np.float64)
         return closed_vec + alpha * (open_vec - closed_vec)
+
+    def f_t_ee_matrix(self) -> np.ndarray:
+        """Return 4x4 ``F_T_EE`` (``T_link8_from_O_T_EE``)."""
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = Rotation.from_euler("xyz", self.f_t_ee_rpy_rad).as_matrix()
+        mat[:3, 3] = np.asarray(self.f_t_ee_xyz_m, dtype=np.float64)
+        return mat
+
+    def inv_f_t_ee_matrix(self) -> np.ndarray:
+        """Return 4x4 ``(F_T_EE)^-1`` (``T_O_T_EE_from_link8``)."""
+        return np.linalg.inv(self.f_t_ee_matrix())
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "RobotiqGeometryConfig":
@@ -68,7 +102,44 @@ class RobotiqGeometryConfig:
             return cls()
         mode = str(raw.get("gripper_mode", "continuous")).strip().lower()
         if mode not in {"continuous", "binary"}:
-            raise ValueError(f"gripper_mode must be 'continuous' or 'binary', got {mode!r}")
+            raise ValueError(
+                f"gripper_mode must be 'continuous' or 'binary', got {mode!r}"
+            )
+        preset = str(raw.get("f_t_ee_preset", "") or "").strip().lower()
+        if preset in {"franka_default", "fr3_default", "desk_default"}:
+            default_ft_xyz = FRANKA_DEFAULT_F_T_EE_XYZ_M
+            default_ft_rpy = FRANKA_DEFAULT_F_T_EE_RPY_RAD
+        elif preset in {"", "identity", "flange", "none"}:
+            default_ft_xyz = (0.0, 0.0, 0.0)
+            default_ft_rpy = (0.0, 0.0, 0.0)
+        else:
+            raise ValueError(
+                f"Unknown f_t_ee_preset {preset!r}; expected 'franka_default' or 'identity'."
+            )
+
+        if "f_t_ee" in raw and raw["f_t_ee"] is not None:
+            ft_mat = parse_relative_transform(raw["f_t_ee"])
+            ft_xyz = tuple(float(v) for v in ft_mat[:3, 3])
+            ft_rpy = tuple(
+                float(v) for v in Rotation.from_matrix(ft_mat[:3, :3]).as_euler("xyz")
+            )
+        else:
+            ft_xyz = tuple(float(v) for v in raw.get("f_t_ee_xyz_m", default_ft_xyz))
+            if "f_t_ee_rpy_deg" in raw and raw["f_t_ee_rpy_deg"] is not None:
+                ft_rpy = tuple(
+                    math.radians(float(v)) for v in raw["f_t_ee_rpy_deg"]
+                )
+            else:
+                ft_rpy = tuple(
+                    float(v) for v in raw.get("f_t_ee_rpy_rad", default_ft_rpy)
+                )
+
+        eoh_frame = str(raw.get("eye_on_hand_frame", "auto")).strip().lower()
+        if eoh_frame not in {"auto", "o_t_ee", "flange", "tcp"}:
+            raise ValueError(
+                f"eye_on_hand_frame must be 'auto', 'o_t_ee', 'flange', or 'tcp'; got {eoh_frame!r}"
+            )
+
         return cls(
             closing_axis_in_flange=tuple(
                 float(v) for v in raw.get("closing_axis_in_flange", (0.0, 1.0, 0.0))
@@ -84,6 +155,9 @@ class RobotiqGeometryConfig:
             ),
             max_jaw_mm=float(raw.get("max_jaw_mm", 85.0)),
             gripper_mode=mode,  # type: ignore[arg-type]
+            f_t_ee_xyz_m=ft_xyz,  # type: ignore[arg-type]
+            f_t_ee_rpy_rad=ft_rpy,  # type: ignore[arg-type]
+            eye_on_hand_frame=eoh_frame,  # type: ignore[arg-type]
         )
 
 
@@ -116,7 +190,9 @@ class SafetyConfig:
         defaults = cls().__dict__.copy()
         for k, v in raw.items():
             if k in defaults:
-                defaults[k] = tuple(float(x) for x in v) if k.startswith("workspace_") else v
+                defaults[k] = (
+                    tuple(float(x) for x in v) if k.startswith("workspace_") else v
+                )
         return cls(**defaults)
 
 
@@ -126,7 +202,8 @@ def parse_relative_transform(spec: Any) -> np.ndarray:
     Accepted formats:
     - 4x4 nested list/array ``T_dst_from_src``;
     - 6-element sequence ``[x, y, z, roll, pitch, yaw]`` (metres, extrinsic XYZ rad);
-    - mapping with ``translation`` (3) and ``quaternion_xyzw`` (4) or ``quaternion_wxyz`` (4) or ``rpy`` (3).
+    - mapping with ``matrix``, or ``translation``/``xyz`` (3) + ``quaternion_xyzw``/
+      ``quat_xyzw`` / ``quaternion_wxyz`` / ``quat_wxyz`` / ``rpy``.
     """
     if isinstance(spec, Mapping):
         if "matrix" in spec:
@@ -153,7 +230,8 @@ def parse_relative_transform(spec: Any) -> np.ndarray:
             ).as_matrix()
         else:
             raise ValueError(
-                "Transform mapping requires quaternion_xyzw/quat_xyzw, quaternion_wxyz/quat_wxyz, or rpy"
+                "Transform mapping requires quaternion_xyzw/quat_xyzw, "
+                "quaternion_wxyz/quat_wxyz, or rpy"
             )
         return mat
 
@@ -170,12 +248,22 @@ def parse_relative_transform(spec: Any) -> np.ndarray:
     )
 
 
-def load_easy_handeye_matrix(path: str | Path) -> np.ndarray:
-    """Load an ``easy_handeye`` YAML calibration file as a 4x4 ``T_parent_from_cam`` matrix.
+def infer_handeye_effector_frame(raw: Mapping[str, Any]) -> Literal["o_t_ee", "flange"]:
+    """Infer whether an ``easy_handeye`` YAML was calibrated to ``O_T_EE`` or ``link8``."""
+    params = raw.get("parameters")
+    if isinstance(params, Mapping):
+        eff = str(params.get("robot_effector_frame") or "").strip().lower()
+        if any(tok in eff for tok in ("link8", "flange", "link7")):
+            return "flange"
+        if eff.endswith("_ee") or "o_t_ee" in eff or eff == "ee":
+            return "o_t_ee"
+    return "o_t_ee"
 
-    Supports both ROS1 (``transformation: {x, y, z, qx, qy, qz, qw}``) and ROS2
-    (``transform: {translation: ..., rotation: ...}``) schemas.
-    """
+
+def load_easy_handeye_entry(
+    path: str | Path,
+) -> tuple[np.ndarray, Literal["o_t_ee", "flange"]]:
+    """Load an ``easy_handeye`` YAML as ``(T_parent_from_cam, effector_frame_hint)``."""
     raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
         raise ValueError(f"Invalid easy_handeye YAML at {path}")
@@ -183,15 +271,33 @@ def load_easy_handeye_matrix(path: str | Path) -> np.ndarray:
     if "translation" in tf and "rotation" in tf:
         tr, ro = tf["translation"], tf["rotation"]
         xyz = [float(tr["x"]), float(tr["y"]), float(tr["z"])]
-        quat_xyzw = [float(ro["x"]), float(ro["y"]), float(ro["z"]), float(ro["w"])]
+        quat_xyzw = [
+            float(ro["x"]),
+            float(ro["y"]),
+            float(ro["z"]),
+            float(ro["w"]),
+        ]
     elif all(k in tf for k in ("x", "y", "z", "qx", "qy", "qz", "qw")):
         xyz = [float(tf["x"]), float(tf["y"]), float(tf["z"])]
-        quat_xyzw = [float(tf["qx"]), float(tf["qy"]), float(tf["qz"]), float(tf["qw"])]
+        quat_xyzw = [
+            float(tf["qx"]),
+            float(tf["qy"]),
+            float(tf["qz"]),
+            float(tf["qw"]),
+        ]
     else:
-        raise ValueError(f"Unrecognized easy_handeye transform keys in {path}: {list(tf)}")
+        raise ValueError(
+            f"Unrecognized easy_handeye transform keys in {path}: {list(tf)}"
+        )
     mat = np.eye(4, dtype=np.float64)
     mat[:3, :3] = Rotation.from_quat(quat_xyzw).as_matrix()
     mat[:3, 3] = xyz
+    return mat, infer_handeye_effector_frame(raw)
+
+
+def load_easy_handeye_matrix(path: str | Path) -> np.ndarray:
+    """Load an ``easy_handeye`` YAML calibration file as a 4x4 ``T_parent_from_cam`` matrix."""
+    mat, _ = load_easy_handeye_entry(path)
     return mat
 
 
@@ -202,7 +308,7 @@ def compute_dual_franka_coordinates(
 ) -> Coordinates:
     """Build midpoint General Frame Coordinates expressed in the ``right_base`` world frame.
 
-    Matches ``robotwin``, ``robodojo``, and dual-arm ``maniskill``:
+    Matches ``robotwin``, ``robodojo``, ``robouniverse`` dual-arm, and dual-arm ``maniskill``:
     - Origin = midpoint of left & right ``panda_link0`` bases;
     - ``+Y`` = right_base -> left_base horizontal vector (robot left);
     - ``+Z`` = world up;
@@ -211,8 +317,12 @@ def compute_dual_franka_coordinates(
     left_origin = np.asarray(t_right_from_left[:3, 3], dtype=np.float64)
     right_origin = np.zeros(3, dtype=np.float64)
     mid = 0.5 * (left_origin + right_origin)
-    table_top = np.array([mid[0], mid[1], float(table_height_in_right_base_m)], dtype=np.float64)
-    cal = mounting_calibration(left_origin, right_origin, table_top, support_surface="table")
+    table_top = np.array(
+        [mid[0], mid[1], float(table_height_in_right_base_m)], dtype=np.float64
+    )
+    cal = mounting_calibration(
+        left_origin, right_origin, table_top, support_surface="table"
+    )
     cal["tcp"] = "robotiq_inner_contact_pad_midpoint"
     return Coordinates.from_control({"coordinate_calibration": cal})
 
@@ -231,12 +341,28 @@ def matrix_to_pose_xyzw(mat: np.ndarray) -> np.ndarray:
     return np.concatenate([mat[:3, 3], Rotation.from_matrix(mat[:3, :3]).as_quat()])
 
 
+def o_t_ee_to_flange_matrix(
+    o_t_ee_mat: np.ndarray,
+    robotiq: RobotiqGeometryConfig,
+) -> np.ndarray:
+    """Recover ``T_world_from_link8`` from ``T_world_from_O_T_EE`` using ``F_T_EE``."""
+    return o_t_ee_mat @ robotiq.inv_f_t_ee_matrix()
+
+
+def flange_to_o_t_ee_matrix(
+    flange_mat: np.ndarray,
+    robotiq: RobotiqGeometryConfig,
+) -> np.ndarray:
+    """Compute ``T_world_from_O_T_EE`` from ``T_world_from_link8`` using ``F_T_EE``."""
+    return flange_mat @ robotiq.f_t_ee_matrix()
+
+
 def flange_to_tcp_pose(
     flange_mat: np.ndarray,
     opening: float,
     robotiq: RobotiqGeometryConfig,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute world-frame ``(tcp_xyz, tool_rotation_world)`` from flange pose + opening."""
+    """Compute world-frame ``(tcp_xyz, tool_rotation_world)`` from ``panda_link8`` + opening."""
     offset = robotiq.pad_offset_in_flange(opening)
     tcp_xyz = flange_mat[:3, 3] + flange_mat[:3, :3] @ offset
     tool_rot = flange_mat[:3, :3] @ robotiq.tool_rotation()
@@ -249,7 +375,7 @@ def tcp_to_flange_pose(
     opening: float,
     robotiq: RobotiqGeometryConfig,
 ) -> np.ndarray:
-    """Invert ``flange_to_tcp_pose`` to compute commanded 4x4 flange pose in world frame."""
+    """Invert ``flange_to_tcp_pose`` to compute commanded 4x4 ``panda_link8`` pose in world frame."""
     flange_rot = tool_world_rot @ robotiq.tool_rotation().T
     offset = robotiq.pad_offset_in_flange(opening)
     flange_xyz = tcp_world_xyz - flange_rot @ offset
@@ -259,14 +385,65 @@ def tcp_to_flange_pose(
     return mat
 
 
+def o_t_ee_to_tcp_pose(
+    o_t_ee_mat: np.ndarray,
+    opening: float,
+    robotiq: RobotiqGeometryConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute world-frame ``(tcp_xyz, tool_rotation_world)`` from ``O_T_EE`` + opening."""
+    flange_mat = o_t_ee_to_flange_matrix(o_t_ee_mat, robotiq)
+    return flange_to_tcp_pose(flange_mat, opening, robotiq)
+
+
+def tcp_to_o_t_ee_pose(
+    tcp_world_xyz: np.ndarray,
+    tool_world_rot: np.ndarray,
+    opening: float,
+    robotiq: RobotiqGeometryConfig,
+) -> np.ndarray:
+    """Compute commanded 4x4 ``O_T_EE`` pose in world frame from desired pad TCP pose."""
+    flange_mat = tcp_to_flange_pose(tcp_world_xyz, tool_world_rot, opening, robotiq)
+    return flange_to_o_t_ee_matrix(flange_mat, robotiq)
+
+
+def resolve_eye_on_hand_parent_matrix(
+    o_t_ee_mat: np.ndarray,
+    opening: float,
+    robotiq: RobotiqGeometryConfig,
+    yaml_frame_hint: Literal["o_t_ee", "flange"] = "o_t_ee",
+) -> np.ndarray:
+    """Return the 4x4 world pose of the frame that an eye-on-hand camera YAML references."""
+    frame = (
+        yaml_frame_hint
+        if robotiq.eye_on_hand_frame == "auto"
+        else robotiq.eye_on_hand_frame
+    )
+    if frame == "o_t_ee":
+        return o_t_ee_mat
+    if frame == "flange":
+        return o_t_ee_to_flange_matrix(o_t_ee_mat, robotiq)
+    tcp_xyz, tool_rot = o_t_ee_to_tcp_pose(o_t_ee_mat, opening, robotiq)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = tool_rot
+    mat[:3, 3] = tcp_xyz
+    return mat
+
+
 def wrench_exceeds_limit(
     force: Sequence[float] | None,
     torque: Sequence[float] | None,
     safety: SafetyConfig,
 ) -> bool:
-    if force is not None and float(np.linalg.norm(np.asarray(force, dtype=float))) > safety.max_force_n:
+    if (
+        force is not None
+        and float(np.linalg.norm(np.asarray(force, dtype=float))) > safety.max_force_n
+    ):
         return True
-    if torque is not None and float(np.linalg.norm(np.asarray(torque, dtype=float))) > safety.max_torque_nm:
+    if (
+        torque is not None
+        and float(np.linalg.norm(np.asarray(torque, dtype=float)))
+        > safety.max_torque_nm
+    ):
         return True
     return False
 
@@ -280,8 +457,12 @@ def cli_confirm_move(
     """Interactive terminal gate for ``--confirm-before-move`` safety trials."""
     cm = [round(float(v) * 100.0, 2) for v in target_xyz_m]
     rpy = [round(float(v), 3) for v in target_rpy]
-    ans = input(
-        f"[CONFIRM MOVE] arm={arm} target_xyz_cm={cm} rpy_rad={rpy} "
-        f"displacement={disp_m * 100.0:.2f}cm | Press [Enter] to execute, [n] to block: "
-    ).strip().lower()
+    ans = (
+        input(
+            f"[CONFIRM MOVE] arm={arm} target_xyz_cm={cm} rpy_rad={rpy} "
+            f"displacement={disp_m * 100.0:.2f}cm | Press [Enter] to execute, [n] to block: "
+        )
+        .strip()
+        .lower()
+    )
     return ans in {"", "y", "yes"}

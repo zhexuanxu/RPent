@@ -33,7 +33,9 @@ class FrankaEnvClient(BaseEnvClient):
         "env.reset": 180.0,
         "env.move_delta": 120.0,
         "env.rotate_delta": 120.0,
+        "env.move_pose": 120.0,
         "env.set_gripper": 120.0,
+        "env.set_gripper_width": 120.0,
         "env.chunk_step": 300.0,
     }
 
@@ -103,6 +105,26 @@ class FrankaEnvClient(BaseEnvClient):
             "env.set_gripper",
             kwargs={"open": bool(open)},
             timeout_s=self._TIMEOUT_S["env.set_gripper"],
+        )
+        self._remember_states(result.get("states"))
+        return result
+
+    def set_gripper_width(self, *, width_m: float) -> dict[str, Any]:
+        result = self._client.call(
+            "env.set_gripper_width",
+            kwargs={"width_m": float(width_m)},
+            timeout_s=self._TIMEOUT_S["env.set_gripper_width"],
+        )
+        self._remember_states(result.get("states"))
+        return result
+
+    def move_pose(self, target_pose_xyzw: np.ndarray | list[float]) -> dict[str, Any]:
+        result = self._client.call(
+            "env.move_pose",
+            kwargs={
+                "target_pose_xyzw": np.asarray(target_pose_xyzw, dtype=np.float32)
+            },
+            timeout_s=self._TIMEOUT_S["env.move_pose"],
         )
         self._remember_states(result.get("states"))
         return result

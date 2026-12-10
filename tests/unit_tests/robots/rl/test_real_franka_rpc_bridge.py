@@ -1,0 +1,497 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""End-to-end unit tests for the real single/dual Franka RPC bridge & F_T_EE kinematics."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import yaml
+from scipy.spatial.transform import Rotation
+
+from robots.dual_franka.env_server import DualFrankaEnvFacade
+from robots.rl.envs.real_franka_common import (
+    RobotiqGeometryConfig,
+    infer_handeye_effector_frame,
+    matrix_to_pose_xyzw,
+    o_t_ee_to_flange_matrix,
+    o_t_ee_to_tcp_pose,
+    pose_xyzw_to_matrix,
+    resolve_eye_on_hand_parent_matrix,
+    tcp_to_o_t_ee_pose,
+)
+from robots.rl.envs.real_franka_rpc import resolve_rl_franka_config
+from rpent.utils.rpc.http_rpc import HttpRpcServer
+from tools.rl.run_real_franka import (
+    build_toolkit_from_config,
+    parse_inline_tool_calls,
+)
+from tools.rl.verify_real_franka_calib import verify_config
+
+
+class _FakeDualFrankaRpcServerBackend:
+    """Simulates uav001's DualFrankaEnvWorker over real HTTP RPC (right_base world frame)."""
+
+    def __init__(self, *, legacy_only: bool = False) -> None:
+        self.legacy_only = legacy_only
+        self.t_right_from_left = np.eye(4, dtype=np.float64)
+        self.t_right_from_left[:3, 3] = [0.0, 0.575, 0.0]
+        # Recorded uav001 reset O_T_EE poses in right_base:
+        self.left_pose_rb = np.array(
+            [0.550422, 0.586529, 0.219148, 0.412742, 0.910723, -0.014960, -0.001785],
+            dtype=np.float64,
+        )
+        self.right_pose_rb = np.array(
+            [0.569400, -0.048000, 0.225400, 0.909400, -0.415900, 0.001700, -0.002700],
+            dtype=np.float64,
+        )
+        self.left_width_m = 0.084
+        self.right_width_m = 0.084
+        self.obs_calls = 0
+        self.left_moves = 0
+        self.right_moves = 0
+        self.intrinsic = [
+            [600.0, 0.0, 320.0],
+            [0.0, 600.0, 240.0],
+            [0.0, 0.0, 1.0],
+        ]
+
+    def get_env_meta(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "action_dim": 20,
+            "per_arm_dim": 10,
+            "action_scale": [1.0, 1.0, 1.0],
+            "arms": ["left", "right"],
+            "explicit_reset_only": True,
+            "supports_set_gripper_width": not self.legacy_only,
+            "supports_move_pose": not self.legacy_only,
+        }
+
+    def reset(self) -> dict[str, Any]:
+        return {"ok": True, "robot_state": self.get_robot_state(), "states": np.zeros(20)}
+
+    def get_robot_state(self) -> dict[str, Any]:
+        left_local = self.left_pose_rb.copy()
+        left_local[:3] -= self.t_right_from_left[:3, 3]
+        return {
+            "coordinate_frame": "right_base",
+            "left_arm": {
+                "tcp_pose": self.left_pose_rb.astype(np.float32),
+                "tcp_pose_frame": "right_base",
+                "raw_tcp_pose": left_local.astype(np.float32),
+                "raw_tcp_pose_frame": "left_base",
+                "gripper_position": self.left_width_m,
+                "gripper_max_width": 0.085,
+                "gripper_open": self.left_width_m >= 0.042,
+                "tcp_force": np.zeros(3, dtype=np.float32),
+                "tcp_torque": np.zeros(3, dtype=np.float32),
+            },
+            "right_arm": {
+                "tcp_pose": self.right_pose_rb.astype(np.float32),
+                "tcp_pose_frame": "right_base",
+                "raw_tcp_pose": self.right_pose_rb.astype(np.float32),
+                "raw_tcp_pose_frame": "right_base",
+                "gripper_position": self.right_width_m,
+                "gripper_max_width": 0.085,
+                "gripper_open": self.right_width_m >= 0.042,
+                "tcp_force": np.zeros(3, dtype=np.float32),
+                "tcp_torque": np.zeros(3, dtype=np.float32),
+            },
+        }
+
+    def get_observation(self) -> dict[str, Any]:
+        self.obs_calls += 1
+        rgb = np.full((480, 640, 3), 128, dtype=np.uint8)
+        depth = np.full((480, 640), 0.75, dtype=np.float32)
+        return {
+            "states": np.zeros(20, dtype=np.float32),
+            "raw_camera_frames": {
+                "base_0_rgb": rgb,
+                "left_wrist_0_rgb": rgb.copy(),
+                "right_wrist_0_rgb": rgb.copy(),
+            },
+            "raw_camera_depths": {
+                "base_0_rgb": depth,
+                "left_wrist_0_rgb": depth.copy(),
+                "right_wrist_0_rgb": depth.copy(),
+            },
+        }
+
+    def get_camera_meta(self) -> dict[str, Any]:
+        entry = {"intrinsic_K": self.intrinsic, "depth_scale": 1.0}
+        return {
+            "base_0_rgb": dict(entry),
+            "left_wrist_0_rgb": dict(entry),
+            "right_wrist_0_rgb": dict(entry),
+        }
+
+    def move_delta(self, arm: str, delta_xyz: Any) -> dict[str, Any]:
+        d = np.asarray(delta_xyz, dtype=np.float64)
+        if arm == "left":
+            self.left_pose_rb[:3] += d
+            self.left_moves += 1
+        else:
+            self.right_pose_rb[:3] += d
+            self.right_moves += 1
+        return {"ok": True, "steps_used": 1, "states": np.zeros(20, dtype=np.float32)}
+
+    def rotate_delta(self, arm: str, delta_rpy: Any) -> dict[str, Any]:
+        dr = Rotation.from_euler("xyz", np.asarray(delta_rpy, dtype=np.float64))
+        pose = self.left_pose_rb if arm == "left" else self.right_pose_rb
+        pose[3:7] = (dr * Rotation.from_quat(pose[3:7])).as_quat()
+        if arm == "left":
+            self.left_moves += 1
+        else:
+            self.right_moves += 1
+        return {"ok": True, "steps_used": 1, "states": np.zeros(20, dtype=np.float32)}
+
+    def set_gripper(self, arm: str, *, open: bool) -> dict[str, Any]:
+        w = 0.085 if open else 0.0
+        if arm == "left":
+            self.left_width_m = w
+        else:
+            self.right_width_m = w
+        return {
+            "ok": True,
+            "robot_state": self.get_robot_state(),
+            "states": np.zeros(20, dtype=np.float32),
+        }
+
+    def chunk_step(self, actions: Any, *, return_all_frames: bool = False) -> dict[str, Any]:
+        del actions, return_all_frames
+        return {"observation": {"states": np.zeros(20, dtype=np.float32)}}
+
+    def recover_joint_posture(
+        self, *, reason: str = "", return_to_start: bool = True
+    ) -> dict[str, Any]:
+        return {"ok": True, "reason": reason, "return_to_start": return_to_start}
+
+
+def _write_handeye_yaml(path: Path, mat: np.ndarray, effector_frame: str) -> None:
+    q = Rotation.from_matrix(mat[:3, :3]).as_quat()
+    payload = {
+        "parameters": {
+            "eye_on_hand": "ee" in effector_frame.lower() or "link8" in effector_frame.lower(),
+            "robot_base_frame": "right_base",
+            "robot_effector_frame": effector_frame,
+        },
+        "transformation": {
+            "x": float(mat[0, 3]),
+            "y": float(mat[1, 3]),
+            "z": float(mat[2, 3]),
+            "qx": float(q[0]),
+            "qy": float(q[1]),
+            "qz": float(q[2]),
+            "qw": float(q[3]),
+        },
+    }
+    path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+
+def test_uav001_f_t_ee_and_eye_on_hand_kinematics():
+    cfg = RobotiqGeometryConfig.from_mapping(
+        {
+            "f_t_ee_preset": "franka_default",
+            "closing_axis_in_flange": [1.0, 0.0, 0.0],
+            "approach_axis_in_flange": [0.0, 0.0, 1.0],
+            "pad_offset_open_m": [0.0, 0.0, 0.145],
+            "pad_offset_closed_m": [0.0, 0.0, 0.165],
+        }
+    )
+    # Recorded step=1 left arm O_T_EE from uav001:
+    o_t_ee = pose_xyzw_to_matrix(
+        [0.550422, 0.011529, 0.219148, 0.412742, 0.910723, -0.014960, -0.001785]
+    )
+    flange = o_t_ee_to_flange_matrix(o_t_ee, cfg)
+    # Flange Z must be ~10.34 cm ABOVE O_T_EE (0.21915 + 0.10335 = 0.3225 m):
+    assert flange[2, 3] == pytest.approx(0.3225, abs=5e-4)
+
+    tcp_xyz, tool_rot = o_t_ee_to_tcp_pose(o_t_ee, 1.0, cfg)
+    # Pad TCP when open (0.145 m below flange) is ~4.16 cm BELOW O_T_EE (~0.1775 m):
+    assert tcp_xyz[2] == pytest.approx(0.1775, abs=1e-3)
+    # Jaw closing axis (+X of tool_rot) aligns with +Y_world ([0, +1, 0]) in base_s01.png!
+    assert tool_rot[1, 0] > 0.99
+
+    # Exact invertibility back to O_T_EE
+    recovered_o_t_ee = tcp_to_o_t_ee_pose(tcp_xyz, tool_rot, 1.0, cfg)
+    np.testing.assert_allclose(recovered_o_t_ee, o_t_ee, atol=1e-7)
+
+    # Eye-on-hand parent selection
+    assert (
+        infer_handeye_effector_frame(
+            {"parameters": {"robot_effector_frame": "left_ee_O_T_EE"}}
+        )
+        == "o_t_ee"
+    )
+    assert (
+        infer_handeye_effector_frame(
+            {"parameters": {"robot_effector_frame": "panda_link8"}}
+        )
+        == "flange"
+    )
+    np.testing.assert_allclose(
+        resolve_eye_on_hand_parent_matrix(o_t_ee, 1.0, cfg, "o_t_ee"),
+        o_t_ee,
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        resolve_eye_on_hand_parent_matrix(o_t_ee, 1.0, cfg, "flange"),
+        flange,
+        atol=1e-7,
+    )
+
+
+def test_dual_and_single_arm_on_dual_rpc_bridge_over_http(tmp_path: Path):
+    # Top camera sits at [0.50, 0.2875, 0.69] in right_base looking straight down (-Z):
+    # Optical +Z = [0, 0, -1], +X = [0, -1, 0], +Y = [-1, 0, 0].
+    # At depth=0.75 m on principal point (row=240, col=320), world point in right_base is
+    # [0.50, 0.2875, 0.69 - 0.75 = -0.06] (right at the midpoint X=0.50, Y=0.2875, Z=-0.06!).
+    t_base_cam = np.eye(4, dtype=np.float64)
+    t_base_cam[:3, :3] = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+    t_base_cam[:3, 3] = [0.50, 0.2875, 0.69]
+
+    t_wrist = np.eye(4, dtype=np.float64)
+    t_wrist[:3, 3] = [0.05, 0.0, -0.08]
+
+    base_yaml = tmp_path / "top_to_right.yaml"
+    lw_yaml = tmp_path / "lw_eoh.yaml"
+    rw_yaml = tmp_path / "rw_eoh.yaml"
+    _write_handeye_yaml(base_yaml, t_base_cam, "right_ee_O_T_EE")
+    _write_handeye_yaml(lw_yaml, t_wrist, "left_ee_O_T_EE")
+    _write_handeye_yaml(rw_yaml, t_wrist, "right_ee_O_T_EE")
+
+    rig_yaml = tmp_path / "rig.yaml"
+    rig_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "robot": {
+                    "single_node": True,
+                    "realtime_config": "ignore",
+                    "arms": {
+                        "left": {"ip": "172.16.0.2", "gripper": {"type": "robotiq"}},
+                        "right": {"ip": "172.16.0.3", "gripper": {"type": "robotiq"}},
+                    },
+                },
+                "cameras": {
+                    "main": "left_wrist_0_rgb",
+                    "observation_depth": True,
+                    "observation": {
+                        "base": [{"serial": "111", "type": "realsense"}],
+                        "left_wrist": [{"serial": "222", "type": "realsense"}],
+                        "right_wrist": [{"serial": "333", "type": "realsense"}],
+                    },
+                },
+                "perception": {
+                    "calibration": {
+                        "base_camera": str(base_yaml),
+                        "left_wrist_camera": str(lw_yaml),
+                        "right_wrist_camera": str(rw_yaml),
+                    },
+                    "projection_views": {
+                        "base": {
+                            "raw_key": "base_0_rgb",
+                            "calibration_key": "base_camera",
+                        },
+                        "left_wrist": {
+                            "raw_key": "left_wrist_0_rgb",
+                            "calibration_key": "left_wrist_camera",
+                        },
+                        "right_wrist": {
+                            "raw_key": "right_wrist_0_rgb",
+                            "calibration_key": "right_wrist_camera",
+                        },
+                    },
+                    "base_frames": {
+                        "T_right_base_left_base": {
+                            "matrix": [
+                                [1.0, 0.0, 0.0, 0.0],
+                                [0.0, 1.0, 0.0, 0.575],
+                                [0.0, 0.0, 1.0, 0.0],
+                                [0.0, 0.0, 0.0, 1.0],
+                            ]
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    backend = _FakeDualFrankaRpcServerBackend(legacy_only=True)
+    facade = DualFrankaEnvFacade(backend)
+    server = HttpRpcServer(("127.0.0.1", 0), facade._dispatch)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    endpoint = f"http://{host}:{port}"
+
+    try:
+        raw_rig = yaml.safe_load(rig_yaml.read_text(encoding="utf-8"))
+        # 1) Live calibration check in dual-arm midpoint frame
+        rep = verify_config(
+            raw_rig,
+            config_path=rig_yaml,
+            mode_override="dual",
+            env_endpoint_override=endpoint,
+            live_check=True,
+        )
+        assert rep["ok"] is True
+
+        # 2) Dual-arm RLToolkit over RPC: verify midpoint coordinates (NO double T_right_from_left!)
+        dual_cfg = resolve_rl_franka_config(
+            raw_rig,
+            config_path=rig_yaml,
+            mode_override="dual",
+            env_endpoint_override=endpoint,
+        )
+        obs_before = backend.obs_calls
+        tk_dual = build_toolkit_from_config(
+            dual_cfg, task="pick cube", dry_run=False, confirm_override=False
+        )
+        init_dual = tk_dual.initial_observation()
+        # Warmup + initial_observation across all 3 cameras must batch into <=2 get_observation() calls!
+        assert 1 <= backend.obs_calls - obs_before <= 2
+
+        st_dual = init_dual.data["state"]
+        # Left arm (Y_rb ≈ +58.65 cm) in midpoint frame (origin Y_rb = +28.75 cm) MUST be ~ +29.9 cm (NOT +87.4 cm!)
+        assert 28.0 < st_dual["left"]["pose"]["xyz"][1] < 32.0
+        # Right arm (Y_rb = -4.80 cm) in midpoint frame MUST be ~ -33.55 cm
+        assert -35.5 < st_dual["right"]["pose"]["xyz"][1] < -31.5
+        # Gripper 0.084m / 0.085m MUST normalize to opening ~0.988, jaw_mm ~84.0 (NOT 0.084!)
+        assert st_dual["left"]["opening"] > 0.95
+        assert st_dual["left"]["jaw_mm"] == pytest.approx(84.0, abs=0.5)
+
+        # Principal point of overview camera projects to [50.0, 0.0, -6.0] cm in midpoint General Frame!
+        bp_dual = tk_dual.execute_tool(
+            "back_project", {"camera": "overview", "step": 0, "pixel": [192, 256]}
+        )
+        np.testing.assert_allclose(
+            bp_dual.data["world_xyz"], [50.0, 0.0, -6.0], atol=0.3
+        )
+
+        # Move left arm to [50.0, 10.0, 15.0] cm in midpoint frame -> Y_rb should become 28.75 + 10.0 = 38.75 cm!
+        obs_before_move = backend.obs_calls
+        mv_res = tk_dual.execute_tool(
+            "execute_actions",
+            {
+                "actions": [
+                    {"action": "move_to", "arm": "left", "xyz": [50.0, 10.0, 15.0]},
+                    {"action": "set_gripper", "arm": "left", "opening": 0.0},
+                ],
+                "observe": "all",
+            },
+        )
+        assert mv_res.data["results"][0]["status"] == "reached"
+        # Post-batch observe="all" across all 3 cameras must fetch fresh frames in exactly 1 batched RPC call!
+        assert backend.obs_calls - obs_before_move == 1
+        assert backend.left_pose_rb[1] == pytest.approx(0.3875, abs=0.01)
+        assert backend.right_moves == 0  # Right arm untouched!
+        tk_dual.close()
+
+        # 3) Single-arm mode on the SAME dual-arm RPC server with active_arm="left"!
+        single_left_cfg = resolve_rl_franka_config(
+            raw_rig,
+            config_path=rig_yaml,
+            mode_override="single",
+            active_arm_override="left",
+            env_endpoint_override=endpoint,
+        )
+        tk_left = build_toolkit_from_config(
+            single_left_cfg,
+            task="single left test",
+            dry_run=False,
+            confirm_override=False,
+        )
+        _ = tk_left.initial_observation()
+        # In left_base General Frame (origin at Y_rb = +57.5 cm), the table point at Y_rb = +28.75 cm
+        # MUST project to Y_left = 28.75 - 57.5 = -28.75 cm!
+        bp_left = tk_left.execute_tool(
+            "back_project", {"camera": "third_person", "step": 0, "pixel": [192, 256]}
+        )
+        np.testing.assert_allclose(
+            bp_left.data["world_xyz"], [50.0, -28.75, -6.0], atol=0.3
+        )
+        # Moving single-arm left to [50.0, -15.0, 12.0] cm in left_base -> Y_rb = 57.5 - 15.0 = 42.5 cm,
+        # still zero right-arm motion!
+        mv_left = tk_left.execute_tool(
+            "execute_actions",
+            {"actions": [{"action": "move_to", "xyz": [50.0, -15.0, 12.0]}]},
+        )
+        assert mv_left.data["results"][0]["status"] == "reached"
+        assert backend.left_pose_rb[1] == pytest.approx(0.425, abs=0.01)
+        assert backend.right_moves == 0
+        tk_left.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_parse_inline_qwen35_and_json_tool_calls():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "execute_actions",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"actions": {"type": "array"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "segment",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "camera": {"type": "string"},
+                        "step": {"type": "integer"},
+                        "prompt": {"type": "string"},
+                    },
+                },
+            },
+        },
+    ]
+
+    xml_reply = (
+        "<tool_call>\n"
+        "<function=segment>\n"
+        "<parameter=camera>\noverview\n</parameter>\n"
+        "<parameter=step>\n0\n</parameter>\n"
+        "<parameter=prompt>\norange cube\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    rem, calls, err = parse_inline_tool_calls(xml_reply, tools=tools)
+    assert err is None
+    assert rem == ""
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "segment"
+    assert '"step": 0' in calls[0]["function"]["arguments"]
+    assert '"prompt": "orange cube"' in calls[0]["function"]["arguments"]
+
+    # Unclosed tag must report syntax error
+    _, bad_calls, bad_err = parse_inline_tool_calls(
+        "<tool_call><function=segment>", tools=tools
+    )
+    assert bad_calls == []
+    assert bad_err == "unclosed_tool_call"

@@ -88,6 +88,29 @@ class DualFrankaEnvClient(FrankaEnvClient):
         self._remember_states(result.get("states"))
         return result
 
+    def set_gripper_width(self, arm: str, *, width_m: float) -> dict[str, Any]:
+        result = self._client.call(
+            "env.set_gripper_width",
+            kwargs={"arm": str(arm), "width_m": float(width_m)},
+            timeout_s=_MOTION_TIMEOUT_S,
+        )
+        self._remember_states(result.get("states"))
+        return result
+
+    def move_pose(
+        self, arm: str, target_pose_xyzw: np.ndarray | list[float]
+    ) -> dict[str, Any]:
+        result = self._client.call(
+            "env.move_pose",
+            kwargs={
+                "arm": str(arm),
+                "target_pose_xyzw": np.asarray(target_pose_xyzw, dtype=np.float32),
+            },
+            timeout_s=_MOTION_TIMEOUT_S,
+        )
+        self._remember_states(result.get("states"))
+        return result
+
     def recover_joint_posture(
         self, *, reason: str = "", return_to_start: bool = True
     ) -> dict[str, Any]:
