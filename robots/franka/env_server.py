@@ -524,7 +524,31 @@ def _launch_worker(
     *,
     create_worker_class: Callable[[], Any],
 ):
+    import os
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
     from rlinf.scheduler import Cluster, ComponentPlacement
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    existing_py_path = os.environ.get("PYTHONPATH", "")
+    py_path = os.pathsep.join(
+        [repo_root]
+        + [p for p in existing_py_path.split(os.pathsep) if p and p != repo_root]
+    )
+    for ng in cfg.cluster.get("node_groups") or ():
+        if ng.get("env_configs") is None:
+            OmegaConf.update(
+                ng,
+                "env_configs",
+                [
+                    {
+                        "node_ranks": str(ng.get("node_ranks", "0")),
+                        "env_vars": [{"PYTHONPATH": py_path}],
+                    }
+                ],
+                force_add=True,
+            )
 
     worker_class = create_worker_class()
     cluster = Cluster(cluster_cfg=cfg.cluster)
