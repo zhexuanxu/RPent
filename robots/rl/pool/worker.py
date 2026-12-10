@@ -562,6 +562,17 @@ class _WorkerSessionHost:
             done = self._env.episode_ended
             if done:
                 terminal = self._env.terminal_result or {}
+                if not terminal or "reward" not in terminal:
+                    raise WorkerInfrastructureError(
+                        {
+                            "kind": "unity_settle_incomplete",
+                            "message": (
+                                "RoboPaint episode ended without a settled terminal_result "
+                                "(likely interrupted Unity teardown or export)"
+                            ),
+                            "retryable": True,
+                        }
+                    )
         return {
             **terminal,
             "text": result.to_text(),
