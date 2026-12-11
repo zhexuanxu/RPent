@@ -536,12 +536,13 @@ def run_real_episode(
     confirm_active = (
         getattr(toolkit._primitives, "_confirm_move_fn", None) is not None
     )
+    max_response_tokens = int(inf.get("max_tokens", 8192))
     monitor = _OperatorMonitor(enabled=(not confirm_active and not observe_only))
     monitor.start()
     print(
         f"[RealFranka] Started {toolkit.environment} | task={task!r} | "
-        f"max_turns={max_turns} | confirm_before_move={confirm_active} | "
-        f"observe_only={observe_only}",
+        f"max_turns={max_turns} | max_response_tokens={max_response_tokens} | "
+        f"confirm_before_move={confirm_active} | observe_only={observe_only}",
         flush=True,
     )
     print(
@@ -559,7 +560,7 @@ def run_real_episode(
     stop_reason = "observe_only" if (observe_only and max_turns <= 0) else "max_turns"
     turns_run = 0
     try:
-        with httpx.Client(timeout=300.0, trust_env=False) as client:
+        with httpx.Client(timeout=600.0, trust_env=False) as client:
             for turn_idx in range(max_turns):
                 ev = monitor.poll()
                 if ev is not None:
@@ -585,7 +586,7 @@ def run_real_episode(
                     tools=tools,
                     temperature=float(inf.get("temperature", 0.2)),
                     top_p=float(inf.get("top_p", 0.95)),
-                    max_tokens=int(inf.get("max_tokens", 8192)),
+                    max_tokens=max_response_tokens,
                     parallel_tool_calls=bool(max_parallel_read_calls > 1),
                     thinking=thinking_enabled,
                     top_k=int(inf.get("top_k", -1)),
@@ -862,6 +863,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output-dir", default=None, help="Directory to save RGB-D/step artifacts."
     )
     parser.add_argument("--max-turns", type=int, default=None)
+    parser.add_argument(
+        "--max-response-tokens",
+        "--max-tokens",
+        dest="max_tokens",
+        type=int,
+        default=None,
+        help="Override per-turn max response tokens sent to VLM (e.g. 16384 for Base, 8192 for RL ckpt).",
+    )
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--api-key", default=None)
     parser.add_argument(
@@ -912,6 +921,8 @@ def main(argv: list[str] | None = None) -> None:
         inf["max_parallel_read_calls"] = int(args.max_parallel_read_calls)
     if args.temperature is not None:
         inf["temperature"] = float(args.temperature)
+    if args.max_tokens is not None:
+        inf["max_tokens"] = int(args.max_tokens)
 
     out = Path(args.output_dir) if args.output_dir else None
     run_real_episode(
