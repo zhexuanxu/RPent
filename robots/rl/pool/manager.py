@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -392,6 +392,23 @@ class SimPoolManager:
             if max_concurrent_spawns > 0
             else None
         )
+        per_gpu_spawn_cap = int(
+            os.environ.get(
+                "RPENT_MAX_CONCURRENT_SPAWNS_PER_GPU",
+                "1"
+                if self.environment in {"robolab", "robodojo", "robouniverse"}
+                else "0",
+            )
+        )
+        self._per_gpu_spawn_cap = max(0, per_gpu_spawn_cap)
+        self._gpu_spawn_sems: dict[int, asyncio.Semaphore] = (
+            {int(g): asyncio.Semaphore(self._per_gpu_spawn_cap) for g in set(self.gpus)}
+            if self._per_gpu_spawn_cap > 0 and self.gpus
+            else {}
+        )
+        self._quarantined_gpus: set[int] = set()
+        self._gpu_consec_spawn_fails: dict[int, int] = {}
+        self._inflight_spawns_by_gpu: dict[int, int] = {}
         self._open_sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(self.max_concurrent_opens)
             if self.max_concurrent_opens is not None and self.max_concurrent_opens > 0
@@ -430,22 +447,43 @@ class SimPoolManager:
                 build_no_inotify, self._sock_dir / "libno_inotify.so"
             )
         if self._isaac_template_dir is None and self._uses_isaac_cache_template():
-            self._isaac_template_dir = await asyncio.to_thread(
-                ensure_isaac_cache_template,
-                environment=self.environment,
-                sim_python=self._effective_isaac_python(),
-                gpu=self.gpus[0],
-                assets_path=self.assets_path,
-                no_inotify_so=self._no_inotify_so,
-                log_dir=self.log_dir,
-            )
+            last_tmpl_exc: Exception | None = None
+            cand_gpus = list(dict.fromkeys(self.gpus))
+            for idx, tmpl_gpu in enumerate(cand_gpus):
+                try:
+                    self._isaac_template_dir = await asyncio.to_thread(
+                        ensure_isaac_cache_template,
+                        environment=self.environment,
+                        sim_python=self._effective_isaac_python(),
+                        gpu=tmpl_gpu,
+                        assets_path=self.assets_path,
+                        no_inotify_so=self._no_inotify_so,
+                        log_dir=self.log_dir,
+                    )
+                    break
+                except Exception as exc:
+                    last_tmpl_exc = exc
+                    if idx + 1 < len(cand_gpus):
+                        self._quarantined_gpus.add(tmpl_gpu)
+                        logger.warning(
+                            "SimPoolManager(%s) cache template warmup failed on GPU %d (%s); "
+                            "quarantining GPU %d and retrying on GPU %d",
+                            self.environment,
+                            tmpl_gpu,
+                            exc,
+                            tmpl_gpu,
+                            cand_gpus[idx + 1],
+                        )
+                    else:
+                        raise last_tmpl_exc
         if not self._uses_isaac_mps() or self._mps_daemons:
             return
         uuids = await asyncio.to_thread(query_gpu_uuids)
         if not uuids:
             return
         unique_gpus = list(dict.fromkeys(self.gpus))
-        per_gpu = max(1, math.ceil(self.num_workers / max(1, len(unique_gpus))))
+        eff_gpu_count = max(1, len(unique_gpus) - 1) if len(unique_gpus) > 1 else 1
+        per_gpu = max(1, math.ceil(self.num_workers / eff_gpu_count))
         shards_per_gpu = max(1, math.ceil(per_gpu / APPS_PER_MPS_DAEMON))
         log_root = self.log_dir if self.log_dir is not None else self._sock_dir
         daemons_to_start: list[tuple[tuple[int, int], MPSDaemon]] = []
@@ -540,6 +578,24 @@ class SimPoolManager:
         task.add_done_callback(self._pending_spawns.discard)
         return await task
 
+    def _select_healthy_gpu(self, preferred_gpu: int | None) -> int | None:
+        if preferred_gpu is None or not self.gpus:
+            return preferred_gpu
+        if preferred_gpu not in self._quarantined_gpus:
+            return preferred_gpu
+        healthy = [
+            g for g in dict.fromkeys(self.gpus) if g not in self._quarantined_gpus
+        ]
+        if not healthy:
+            return preferred_gpu
+        active_counts: dict[int, int] = dict.fromkeys(healthy, 0)
+        for w in self._workers:
+            if w.gpu in active_counts:
+                active_counts[w.gpu] += 1
+        for g in healthy:
+            active_counts[g] += self._inflight_spawns_by_gpu.get(g, 0)
+        return min(healthy, key=lambda g: active_counts[g])
+
     async def _spawn_with_retries(
         self,
         gpu: int | None,
@@ -548,29 +604,84 @@ class SimPoolManager:
         enqueue_idle: bool = True,
     ) -> _WorkerHandle:
         last_exc: Exception | None = None
-        for attempt in range(1, max_attempts + 1):
+        attempt = 0
+        failover_bonus = 0
+        while attempt < max_attempts + failover_bonus:
+            attempt += 1
+            target_gpu = self._select_healthy_gpu(gpu)
+            gpu_sem = (
+                self._gpu_spawn_sems.get(target_gpu)
+                if target_gpu is not None
+                else None
+            )
+            if target_gpu is not None:
+                self._inflight_spawns_by_gpu[target_gpu] = (
+                    self._inflight_spawns_by_gpu.get(target_gpu, 0) + 1
+                )
             try:
-                if self._spawn_sem is not None:
-                    async with self._spawn_sem:
-                        return await self._spawn_worker_impl(
-                            gpu, enqueue_idle=enqueue_idle
-                        )
-                return await self._spawn_worker_impl(gpu, enqueue_idle=enqueue_idle)
+                async with AsyncExitStack() as stack:
+                    if gpu_sem is not None:
+                        await stack.enter_async_context(gpu_sem)
+                    if self._spawn_sem is not None:
+                        await stack.enter_async_context(self._spawn_sem)
+                    # Re-check after waiting on gpu_sem in case a sibling coroutine just quarantined target_gpu
+                    if target_gpu is not None and target_gpu in self._quarantined_gpus:
+                        new_gpu = self._select_healthy_gpu(target_gpu)
+                        if new_gpu != target_gpu:
+                            failover_bonus = min(failover_bonus + 1, 3)
+                            continue
+                    handle = await self._spawn_worker_impl(
+                        target_gpu, enqueue_idle=enqueue_idle
+                    )
+                    if target_gpu is not None:
+                        self._gpu_consec_spawn_fails[target_gpu] = 0
+                    return handle
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 last_exc = exc
-                if attempt >= max_attempts or self._shutting_down or self._sleeping:
+                if self._shutting_down or self._sleeping:
+                    raise
+                if target_gpu is not None:
+                    fails = self._gpu_consec_spawn_fails.get(target_gpu, 0) + 1
+                    self._gpu_consec_spawn_fails[target_gpu] = fails
+                    other_healthy = [
+                        g
+                        for g in dict.fromkeys(self.gpus)
+                        if g != target_gpu and g not in self._quarantined_gpus
+                    ]
+                    if (
+                        target_gpu not in self._quarantined_gpus
+                        and fails >= 2
+                        and other_healthy
+                    ):
+                        self._quarantined_gpus.add(target_gpu)
+                        failover_bonus = max(failover_bonus, attempt)
+                        logger.warning(
+                            "SimPoolManager(%s) quarantining unhealthy GPU %d after %d consecutive "
+                            "spawn failures (%s); failing over onto healthy GPUs %s",
+                            self.environment,
+                            target_gpu,
+                            fails,
+                            exc,
+                            other_healthy,
+                        )
+                if attempt >= max_attempts + failover_bonus:
                     raise
                 logger.warning(
                     "SimPoolManager(%s) worker spawn on GPU %s failed (attempt %d/%d): %s; retrying",
                     self.environment,
-                    gpu,
+                    target_gpu,
                     attempt,
-                    max_attempts,
+                    max_attempts + failover_bonus,
                     exc,
                 )
                 await self._sleep_cancellable(1.0)
+            finally:
+                if target_gpu is not None:
+                    self._inflight_spawns_by_gpu[target_gpu] = max(
+                        0, self._inflight_spawns_by_gpu.get(target_gpu, 1) - 1
+                    )
         assert last_exc is not None
         raise last_exc
 
@@ -1429,22 +1540,24 @@ class SimPoolManager:
             closed_cleanly = False
             rpc_dispatched = False
             try:
-                async with (
-                    self._open_sem if self._open_sem is not None else nullcontext()
-                ):
-                    worker, reserve_token = await self._acquire_idle_worker(
-                        is_disconnected,
-                        avoid_gpus=avoid_gpus,
-                        task_key=task_key,
-                        task_slot_cap=task_slot_cap,
-                        acquire_timeout_s=acquire_timeout_s,
-                        preferred_case=preferred_case,
-                    )
-                    reserved_gpu = worker.gpu
-                    self._sessions[sid] = worker
-                    self._session_cohorts[sid] = cohort_id
-                    self._session_record_artifacts[sid] = record_artifacts
-                    try:
+                worker, reserve_token = await self._acquire_idle_worker(
+                    is_disconnected,
+                    avoid_gpus=avoid_gpus,
+                    task_key=task_key,
+                    task_slot_cap=task_slot_cap,
+                    acquire_timeout_s=acquire_timeout_s,
+                    preferred_case=preferred_case,
+                )
+                reserved_gpu = worker.gpu
+                self._sessions[sid] = worker
+                self._session_cohorts[sid] = cohort_id
+                self._session_record_artifacts[sid] = record_artifacts
+                try:
+                    async with (
+                        self._open_sem
+                        if self._open_sem is not None
+                        else nullcontext()
+                    ):
                         if is_disconnected is not None and await is_disconnected():
                             raise asyncio.CancelledError(
                                 "Client disconnected before open RPC"
@@ -1515,8 +1628,8 @@ class SimPoolManager:
                                 ) from timeout_exc
                         else:
                             result = await worker.rpc(open_payload)
-                    finally:
-                        self._pending_vram.release(reserved_gpu, reserve_token)
+                finally:
+                    self._pending_vram.release(reserved_gpu, reserve_token)
                 worker.pending_opens = max(0, worker.pending_opens - 1)
                 eff_slots = result.get("effective_slots")
                 if (
@@ -1994,6 +2107,7 @@ class SimPoolManager:
             "workers_idle": workers_idle,
             "processes_total": len(self._workers),
             "slots_per_worker": self.slots_per_worker,
+            "max_workers_per_case": self.max_workers_per_case,
             "render_quality": self.render_quality,
             "active_sessions": len(self._sessions),
             "sleepable": self.sleepable,

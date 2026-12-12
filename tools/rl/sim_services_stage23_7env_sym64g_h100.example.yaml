@@ -1,0 +1,272 @@
+# Symmetric Single-Node Stage 2 / Stage 3 (7-Env) H100 (8x 80GB) Template — 64 Inflight Groups (512 Active Slots, 537 Physical Workers) per Node
+#
+# Modular Linear Scaling Rule (1 Env Node = 64 Inflight Groups + 128 Buffered Groups):
+#   - 3 Env Nodes (24 Sim GPUs, 88-GPU total): 192 inflight groups (1,536 slots, 1,611 phys) | max_buffered = 384
+#   - 4 Env Nodes (32 Sim GPUs, 96-GPU total): 256 inflight groups (2,048 slots, 2,148 phys) | max_buffered = 512
+#
+# Strict Three-Zone Per-Node GPU Partitioning (~65-71 GiB/GPU across all 8 GPUs, >10 GiB free headroom/GPU):
+#   - Zone A (GPUs [0, 1, 2]): Dedicated RoboLab (11w/GPU = 33w/node, ~65.2 GiB/GPU, zero SAM3/CuRobo/Reward contention)
+#   - Zone B (GPUs [3, 4, 5]): Dedicated RoboUniverse (12w/GPU = 36w/node, ~56.0 GiB) + SAM3 on [4, 5] + light pools
+#   - Zone C (GPUs [6, 7]):    Dedicated RoboTwin (22w/GPU = 44w/node, ~51.5 GiB) + CuRobo + SAM3 + Reward + light pools
+#
+# Per-Node 64-Group Breakdown:
+#   - robolab      (:28564):  33 workers ->  4g/node ( 32 slots + 1 spare;  3-node=12g/ 99w, 4-node=16g/132w)
+#   - robouniverse (:28568):  36 workers ->  4g/node ( 32 slots + 4 spares; 3-node=12g/108w, 4-node=16g/144w)
+#   - robotwin     (:28562):  44 workers ->  5g/node ( 40 slots + 4 spares; 3-node=15g/132w, 4-node=20g/176w)
+#   - maniskill    (:28567):  92 workers -> 11g/node ( 88 slots + 4 spares; 3-node=33g/276w, 4-node=44g/368w)
+#   - libero       (:28561): 148 workers -> 18g/node (144 slots + 4 spares; 3-node=54g/444w, 4-node=72g/592w)
+#   - metaworld    (:28565):  68 workers ->  8g/node ( 64 slots + 4 spares; 3-node=24g/204w, 4-node=32g/272w)
+#   - robopaint    (:28566): 116 workers -> 14g/node (112 slots + 4 spares; 3-node=42g/348w, 4-node=56g/464w)
+#   Total per node: 64 inflight groups (512 active slots, 537 physical workers)
+#
+# For Stage 3 Sim2Real, set env.RPENT_SIM2REAL_CONFIG="stage3" and simulators.robolab.env.RPENT_ROBOLAB_RANDOMIZE_SHOULDER="1"
+# (RoboPaint automatically bypasses Sim2Real perturbations).
+
+host: 0.0.0.0
+log_dir: /dev/shm/rpent_h100/logs/sym64g_stage23_7env
+
+env:
+  LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64
+  PYTHONPATH: /dev/shm/rpent_h100/RPent:/dev/shm/rpent_h100/RLinf
+  RPENT_SHM_ROOT: /dev/shm/rpent_h100
+  RPENT_ISAAC_CACHE_ROOT: /dev/shm/rpent_h100/isaac_caches
+  CUDA_DEVICE_ORDER: PCI_BUS_ID
+  MALLOC_ARENA_MAX: "2"
+  RPENT_RENDER_QUALITY: fast
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  # Uncomment for Stage 3 Sim2Real perturbation suite:
+  # RPENT_SIM2REAL_CONFIG: "stage3"
+  NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12
+  no_proxy: 127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  ALL_PROXY: ""
+  http_proxy: ""
+  https_proxy: ""
+  all_proxy: ""
+
+sam3:
+  python: /dev/shm/rpent_h100/envs/sam3/bin/python
+  checkpoint: /dev/shm/rpent_h100/assets/sam3.pt
+  host: 127.0.0.1
+  backend_host: 127.0.0.1
+  gpus: [2, 5, 6, 7]
+  backend_base_port: 28500
+  pool_port: 28520
+  max_pending: 4096
+  timeout_s: 600
+  inst_interactivity: true
+
+curobo:
+  python: /dev/shm/rpent_h100/envs/robotwin/bin/python
+  host: 127.0.0.1
+  gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+  backend_base_port: 28530
+  assets_path: /dev/shm/rpent_h100/assets/robotwin
+  timeout_s: 120
+
+robopaint_reward:
+  python: /dev/shm/rpent_h100/envs/robopaint-reward/bin/python
+  host: 127.0.0.1
+  backend_host: 127.0.0.1
+  gpus: [2, 5]
+  backend_base_port: 28570
+  pool_port: 28569
+  dino_model: /dev/shm/rpent_h100/assets/robopaint/models/facebook/dinov2-base/f9e44c814b77203eaa57a6bdbbd535f21ede1415
+  siglip_model: /dev/shm/rpent_h100/assets/robopaint/models/google/siglip-so400m-patch14-384/9fdffc58afc957d1a03a25b10dba0329ab15c2a3
+  local_files_only: true
+  concurrency: 1
+  max_pending: 1024
+  backend_max_pending: 256
+
+simulators:
+  robolab:
+    python: /dev/shm/rpent_h100/envs/robolab/bin/python
+    host: 0.0.0.0
+    port: 28564
+    gpus: [0, 1, 2, 3]
+    workers: 33
+    slots_per_worker: 1
+    max_workers_per_case: 4
+    min_free_vram_gb: 2.0
+    open_est_vram_gb: 1.5
+    open_vram_wait_timeout_s: 180.0
+    render_quality: fast
+    startup_timeout_s: 1800
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 40
+    max_concurrent_spawns: 8
+    max_concurrent_opens: 8
+    sleepable: false
+    env:
+      OMNI_KIT_ACCEPT_EULA: "Y"
+      ACCEPT_EULA: "Y"
+      PRIVACY_CONSENT: "Y"
+      OMP_NUM_THREADS: "2"
+      RPENT_WORKER_READY_TIMEOUT_S: "600"
+      # Uncomment for Stage 3 50/50 over_shoulder_left / over_shoulder_right randomization:
+      # RPENT_ROBOLAB_RANDOMIZE_SHOULDER: "1"
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      RPENT_ISAAC_KIT_ARGS: >-
+        --/renderer/shadercache/driverDiskCache/sizeInMB=16000
+        --/rtx/verifyDriverVersion/enabled=false
+        --/app/extensions/registryEnabled=false
+        --/persistent/isaac/asset_root/default=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/cloud=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/nvidia=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+
+  robouniverse:
+    python: /dev/shm/rpent_h100/envs/robolab/bin/python
+    host: 0.0.0.0
+    port: 28568
+    gpus: [4, 5, 6, 7]
+    workers: 36
+    slots_per_worker: 1
+    render_quality: fast
+    max_workers_per_case: 3
+    min_free_vram_gb: 2.5
+    open_est_vram_gb: 2.2
+    open_vram_wait_timeout_s: 180.0
+    startup_timeout_s: 1800
+    assets_path: /dev/shm/rpent_h100/assets/robouniverse/data
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 40
+    max_concurrent_spawns: 10
+    max_concurrent_opens: 10
+    sleepable: false
+    env:
+      OMNI_KIT_ACCEPT_EULA: "YES"
+      ACCEPT_EULA: "Y"
+      PRIVACY_CONSENT: "Y"
+      OMP_NUM_THREADS: "2"
+      RPENT_RENDER_QUALITY: fast
+      RPENT_WORKER_READY_TIMEOUT_S: "600"
+      RPENT_EXECUTE_RPC_TIMEOUT_S: "600"
+      ROBOUNIVERSE_DATA_ROOT: /dev/shm/rpent_h100/assets/robouniverse/data
+      ROBOUNIVERSE_RLINF_ROOT: /dev/shm/rpent_h100/assets/robouniverse/rlinf-1935
+      ROBOUNIVERSE_SIM_PYTHON: /dev/shm/rpent_h100/envs/robolab/bin/python
+      RPENT_ROBOUNIVERSE_ASSET_CACHE: /dev/shm/rpent_h100/assets/robouniverse/assets
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      RPENT_ISAAC_KIT_ARGS: >-
+        --/renderer/shadercache/driverDiskCache/sizeInMB=16000
+        --/rtx/verifyDriverVersion/enabled=false
+        --/app/extensions/registryEnabled=false
+        --/persistent/isaac/asset_root/default=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/cloud=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/nvidia=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+
+  robotwin:
+    python: /dev/shm/rpent_h100/envs/robotwin/bin/python
+    host: 0.0.0.0
+    port: 28562
+    gpus: [5, 2, 7, 6, 4, 3, 1, 0]
+    workers: 44
+    render_quality: fast
+    assets_path: /dev/shm/rpent_h100/assets/robotwin
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 20
+    max_concurrent_spawns: 16
+    max_concurrent_opens: 16
+    min_free_vram_gb: 2.0
+    open_est_vram_gb: 0.4
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      ROBOTWIN_ASSETS_PATH: /dev/shm/rpent_h100/assets/robotwin
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  maniskill:
+    python: /dev/shm/rpent_h100/envs/maniskill/bin/python
+    host: 0.0.0.0
+    port: 28567
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
+    workers: 92
+    render_quality: fast
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 30
+    max_concurrent_spawns: 16
+    max_concurrent_opens: 20
+    min_free_vram_gb: 2.0
+    open_est_vram_gb: 0.5
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      MS_ASSET_DIR: /dev/shm/rpent_h100/assets/maniskill
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  libero:
+    python: /dev/shm/rpent_h100/envs/libero/bin/python
+    host: 0.0.0.0
+    port: 28561
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
+    workers: 148
+    render_quality: fast
+    libero_type: pro
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 60
+    max_concurrent_spawns: 24
+    max_concurrent_opens: 32
+    min_free_vram_gb: 1.5
+    open_est_vram_gb: 0.2
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      LIBERO_TYPE: pro
+      LIBERO_CONFIG_PATH: /dev/shm/rpent_h100/assets/libero-config
+      ROBOT_PLATFORM: LIBERO
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  metaworld:
+    python: /dev/shm/rpent_h100/envs/metaworld/bin/python
+    host: 0.0.0.0
+    port: 28565
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
+    workers: 68
+    render_quality: fast
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 60
+    max_concurrent_spawns: 24
+    max_concurrent_opens: 32
+    min_free_vram_gb: 1.0
+    open_est_vram_gb: 0.1
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  robopaint:
+    python: /dev/shm/rpent_h100/envs/robopaint/bin/python
+    host: 0.0.0.0
+    port: 28566
+    gpus: [4, 5, 6, 7, 0, 1, 2, 3]
+    display_base: 100
+    workers: 116
+    max_episodes_per_worker: 25
+    max_concurrent_spawns: 16
+    max_concurrent_opens: 16
+    sleepable: false
+    assets_path: /dev/shm/rpent_h100/assets/robopaint/runtime
+    sam3_endpoint: null
+    reward_endpoint: http://127.0.0.1:28569
+    reward_timeout_s: 90.0
+    port_base: 24000
+    port_stride: 16
+    env:
+      ROBOPAINT_DATASET_ROOT: /dev/shm/rpent_h100/assets/robopaint/robopaint-20261202-v2
+      TMPDIR: /dev/shm/rpent_h100/tmp_robopaint

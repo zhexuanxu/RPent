@@ -1,0 +1,188 @@
+# Symmetric Single-Node Stage 1 (5-Env) H100 (8x 80GB) Template — 64 Inflight Groups (512 Active Slots, 542 Physical Workers) per Node
+#
+# Modular Linear Scaling Rule (1 Env Node = 64 Inflight Groups + 128 Buffered Groups):
+#   - 2 Env Nodes (16 Sim GPUs, 80-GPU total): 128 inflight groups (1,024 slots, 1,084 phys) | max_buffered = 256
+#   - 3 Env Nodes (24 Sim GPUs, 88-GPU total): 192 inflight groups (1,536 slots, 1,626 phys) | max_buffered = 384
+#   - 4 Env Nodes (32 Sim GPUs, 96-GPU total): 256 inflight groups (2,048 slots, 2,168 phys) | max_buffered = 512
+#
+# Per-Node 8x H100 (80GB) Balanced VRAM Layout (~63-66 GiB/GPU across all 8 GPUs, >15 GiB safety headroom/GPU):
+#   - sam3             (:28520): GPUs [4, 5, 6, 7]        (4 instances/node, ~5.8 GiB/card)
+#   - robopaint_reward (:28569): GPUs [6, 7]              (2 instances/node, ~1.8 GiB/card)
+#   - robolab          (:28564): GPUs [0..7],  76 workers ( 9g/node =  72 slots + 4 spares; 10w on [0..3], 9w on [4..7], ~5.8 GiB/w)
+#   - libero           (:28561): GPUs [0..7], 136 workers (16g/node = 128 slots + 8 spares; LIBERO-PRO 15 suites, ~0.10 GiB/w)
+#   - maniskill        (:28567): GPUs [0..5], 126 workers (15g/node = 120 slots + 6 spares; 20 single-arm tasks, ~0.45 GiB/w)
+#   - metaworld        (:28565): GPUs [0..7],  86 workers (10g/node =  80 slots + 6 spares; MuJoCo EGL, ~0.06 GiB/w)
+#   - robopaint        (:28566): GPUs [0..5], 118 workers (14g/node = 112 slots + 6 spares; Stage 1 200 tasks, Xorg :100..:105)
+
+host: 0.0.0.0
+log_dir: /dev/shm/rpent_h100/logs/sym64g_stage1_5env
+
+env:
+  LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64
+  PYTHONPATH: /dev/shm/rpent_h100/RPent
+  RPENT_SHM_ROOT: /dev/shm/rpent_h100
+  RPENT_ISAAC_CACHE_ROOT: /dev/shm/rpent_h100/isaac_caches
+  CUDA_DEVICE_ORDER: PCI_BUS_ID
+  MALLOC_ARENA_MAX: "2"
+  RPENT_RENDER_QUALITY: fast
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  NO_PROXY: 127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12
+  no_proxy: 127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  ALL_PROXY: ""
+  http_proxy: ""
+  https_proxy: ""
+  all_proxy: ""
+
+sam3:
+  python: /dev/shm/rpent_h100/envs/sam3/bin/python
+  checkpoint: /dev/shm/rpent_h100/assets/sam3.pt
+  host: 127.0.0.1
+  backend_host: 127.0.0.1
+  gpus: [4, 5, 6, 7]
+  backend_base_port: 28500
+  pool_port: 28520
+  max_pending: 4096
+  timeout_s: 600
+  inst_interactivity: true
+
+robopaint_reward:
+  python: /dev/shm/rpent_h100/envs/robopaint-reward/bin/python
+  host: 127.0.0.1
+  backend_host: 127.0.0.1
+  gpus: [6, 7]
+  backend_base_port: 28570
+  pool_port: 28569
+  dino_model: /dev/shm/rpent_h100/assets/robopaint/models/facebook/dinov2-base/f9e44c814b77203eaa57a6bdbbd535f21ede1415
+  siglip_model: /dev/shm/rpent_h100/assets/robopaint/models/google/siglip-so400m-patch14-384/9fdffc58afc957d1a03a25b10dba0329ab15c2a3
+  local_files_only: true
+  concurrency: 1
+  max_pending: 1024
+  backend_max_pending: 256
+
+simulators:
+  robolab:
+    python: /dev/shm/rpent_h100/envs/robolab/bin/python
+    host: 0.0.0.0
+    port: 28564
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 76
+    slots_per_worker: 1
+    max_workers_per_case: 4
+    min_free_vram_gb: 2.0
+    open_est_vram_gb: 1.5
+    open_vram_wait_timeout_s: 180.0
+    render_quality: fast
+    startup_timeout_s: 1800
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 40
+    max_concurrent_spawns: 12
+    max_concurrent_opens: 12
+    sleepable: false
+    env:
+      OMNI_KIT_ACCEPT_EULA: "Y"
+      ACCEPT_EULA: "Y"
+      PRIVACY_CONSENT: "Y"
+      OMP_NUM_THREADS: "2"
+      RPENT_WORKER_READY_TIMEOUT_S: "600"
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      RPENT_ISAAC_KIT_ARGS: >-
+        --/renderer/shadercache/driverDiskCache/sizeInMB=16000
+        --/rtx/verifyDriverVersion/enabled=false
+        --/app/extensions/registryEnabled=false
+        --/persistent/isaac/asset_root/default=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/cloud=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+        --/persistent/isaac/asset_root/nvidia=/dev/shm/rpent_h100/assets/isaac_nucleus/Assets/Isaac/5.0
+
+  libero:
+    python: /dev/shm/rpent_h100/envs/libero/bin/python
+    host: 0.0.0.0
+    port: 28561
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 136
+    render_quality: fast
+    libero_type: pro
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 60
+    max_concurrent_spawns: 24
+    max_concurrent_opens: 32
+    min_free_vram_gb: 1.5
+    open_est_vram_gb: 0.2
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      LIBERO_TYPE: pro
+      LIBERO_CONFIG_PATH: /dev/shm/rpent_h100/assets/libero-config
+      ROBOT_PLATFORM: LIBERO
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  maniskill:
+    python: /dev/shm/rpent_h100/envs/maniskill/bin/python
+    host: 0.0.0.0
+    port: 28567
+    gpus: [0, 1, 2, 3, 4, 5]
+    workers: 126
+    render_quality: fast
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 40
+    max_concurrent_spawns: 20
+    max_concurrent_opens: 24
+    min_free_vram_gb: 2.0
+    open_est_vram_gb: 0.5
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      MS_ASSET_DIR: /dev/shm/rpent_h100/assets/maniskill
+      VK_ICD_FILENAMES: /etc/vulkan/icd.d/nvidia_icd.json
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  metaworld:
+    python: /dev/shm/rpent_h100/envs/metaworld/bin/python
+    host: 0.0.0.0
+    port: 28565
+    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+    workers: 86
+    render_quality: fast
+    sam3_endpoint: http://127.0.0.1:28520
+    sam3_timeout_s: 600
+    max_episodes_per_worker: 60
+    max_concurrent_spawns: 24
+    max_concurrent_opens: 32
+    min_free_vram_gb: 1.0
+    open_est_vram_gb: 0.1
+    open_vram_wait_timeout_s: 45.0
+    sleepable: false
+    env:
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+
+  robopaint:
+    python: /dev/shm/rpent_h100/envs/robopaint/bin/python
+    host: 0.0.0.0
+    port: 28566
+    gpus: [0, 1, 2, 3, 4, 5]
+    display_base: 100
+    workers: 118
+    max_episodes_per_worker: 25
+    max_concurrent_spawns: 16
+    max_concurrent_opens: 16
+    sleepable: false
+    assets_path: /dev/shm/rpent_h100/assets/robopaint/runtime
+    sam3_endpoint: null
+    reward_endpoint: http://127.0.0.1:28569
+    reward_timeout_s: 90.0
+    port_base: 24000
+    port_stride: 16
+    env:
+      ROBOPAINT_DATASET_ROOT: /dev/shm/rpent_h100/assets/robopaint/robopaint-20261202-v2
+      TMPDIR: /dev/shm/rpent_h100/tmp_robopaint

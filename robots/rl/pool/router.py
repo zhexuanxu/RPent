@@ -61,8 +61,8 @@ class SimPoolRouter:
         backends: Sequence[str],
         request_timeout_s: float = 1800.0,
         failover_cooldown_s: float = 10.0,
-        cohort_acquire_timeout_s: float = 5.0,
-        cohort_retry_sleep_s: float = 2.5,
+        cohort_acquire_timeout_s: float = 2.0,
+        cohort_retry_sleep_s: float = 2.0,
     ) -> None:
         if not backends:
             raise ValueError("SimPoolRouter requires at least one backend URL")
@@ -87,8 +87,8 @@ class SimPoolRouter:
                 connect=30.0, read=self.request_timeout_s, write=120.0, pool=60.0
             ),
             limits=httpx.Limits(
-                max_connections=1024,
-                max_keepalive_connections=256,
+                max_connections=2048,
+                max_keepalive_connections=512,
                 keepalive_expiry=30.0,
             ),
             trust_env=False,
@@ -118,7 +118,10 @@ class SimPoolRouter:
                 target = int(data.get("workers_target", data.get("workers_total", 0)))
                 if target > 0:
                     self._capacity[url] = target
-                if int(data.get("slots_per_worker", 1)) > 1:
+                if (
+                    int(data.get("slots_per_worker", 1)) > 1
+                    or int(data.get("max_workers_per_case", 0)) > 0
+                ):
                     self._cohort_backends.add(url)
                 else:
                     self._cohort_backends.discard(url)
@@ -256,7 +259,10 @@ class SimPoolRouter:
                 req_headers = {"Accept": BINARY_EXECUTE_MEDIA_TYPE}
                 if (
                     len(self.backends) > 1
-                    and backend in self._cohort_backends
+                    and (
+                        backend in self._cohort_backends
+                        or self.environment in {"robouniverse", "robolab"}
+                    )
                     and self.cohort_acquire_timeout_s > 0.0
                 ):
                     req_headers[_COHORT_ACQUIRE_HEADER] = str(
