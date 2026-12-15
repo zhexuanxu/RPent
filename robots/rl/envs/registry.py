@@ -84,6 +84,11 @@ class WorkerBackend:
     def evict_idle(self) -> None:
         """Release a retained episode runtime without stopping the worker."""
 
+    def evict_cached(self, host: Any) -> None:
+        """Release any host-cached environment after a failed open."""
+        del host
+        self.evict_idle()
+
     def shutdown(self, host: Any) -> None:
         """Release worker-lifetime runtime state."""
 
@@ -176,7 +181,7 @@ class LiberoBackend(WorkerBackend):
         cached = getattr(host, "_cached_libero", None)
         return cached is not None and cached[1] is env
 
-    def shutdown(self, host: Any) -> None:
+    def evict_cached(self, host: Any) -> None:
         cached = getattr(host, "_cached_libero", None)
         if cached is not None:
             host._cached_libero = None
@@ -184,6 +189,9 @@ class LiberoBackend(WorkerBackend):
                 cached[1].close()
             except Exception:
                 pass
+
+    def shutdown(self, host: Any) -> None:
+        self.evict_cached(host)
 
 
 class ManiSkillBackend(WorkerBackend):
@@ -321,7 +329,7 @@ class MetaWorldBackend(WorkerBackend):
         cached = getattr(host, "_cached_metaworld", None)
         return cached is not None and cached[1] is env
 
-    def shutdown(self, host: Any) -> None:
+    def evict_cached(self, host: Any) -> None:
         cached = getattr(host, "_cached_metaworld", None)
         if cached is not None:
             host._cached_metaworld = None
@@ -329,6 +337,9 @@ class MetaWorldBackend(WorkerBackend):
                 cached[1].close()
             except Exception:
                 pass
+
+    def shutdown(self, host: Any) -> None:
+        self.evict_cached(host)
 
 
 class RoboTwinBackend(WorkerBackend):

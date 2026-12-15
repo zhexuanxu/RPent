@@ -509,6 +509,13 @@ class _WorkerSessionHost:
                         close_slot(self, sid)
                     except Exception:
                         pass
+            else:
+                self._toolkit = None
+                for fn in (self._close_env, lambda: self._backend.evict_cached(self)):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
             raise
 
         effective_slots = int(

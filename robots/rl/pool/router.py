@@ -61,6 +61,8 @@ class SimPoolRouter:
         backends: Sequence[str],
         request_timeout_s: float = 1800.0,
         failover_cooldown_s: float = 10.0,
+        max_failover_cooldown_s: float = 120.0,
+        max_failover_attempts: int | None = None,
         cohort_acquire_timeout_s: float = 2.0,
         cohort_retry_sleep_s: float = 2.0,
     ) -> None:
@@ -70,12 +72,23 @@ class SimPoolRouter:
         self.backends = [url.rstrip("/") for url in backends]
         self.request_timeout_s = request_timeout_s
         self.failover_cooldown_s = max(0.0, float(failover_cooldown_s))
+        self.max_failover_cooldown_s = max(
+            self.failover_cooldown_s, float(max_failover_cooldown_s)
+        )
+        self.max_failover_attempts = (
+            max(0, int(max_failover_attempts))
+            if max_failover_attempts is not None
+            else min(3, max(0, len(self.backends) - 1))
+        )
         self.cohort_acquire_timeout_s = max(0.0, float(cohort_acquire_timeout_s))
         self.cohort_retry_sleep_s = max(0.0, float(cohort_retry_sleep_s))
         self._client: Any = None
         self._capacity: dict[str, int] = dict.fromkeys(self.backends, 1)
         self._reserved: dict[str, int] = dict.fromkeys(self.backends, 0)
         self._cooldown_until: dict[str, float] = dict.fromkeys(self.backends, 0.0)
+        self._consec_failures: dict[str, int] = dict.fromkeys(self.backends, 0)
+        self._cooldown_gen: dict[str, int] = dict.fromkeys(self.backends, 0)
+        self._probing: set[str] = set()
         self._unhealthy: set[str] = set()
         self._cohort_backends: set[str] = set()
         self._failovers = 0
@@ -126,7 +139,8 @@ class SimPoolRouter:
                 else:
                     self._cohort_backends.discard(url)
                 if data.get("ok") and not data.get("sleeping"):
-                    self._unhealthy.discard(url)
+                    if time.monotonic() >= self._cooldown_until.get(url, 0.0):
+                        self._unhealthy.discard(url)
                 else:
                     self._unhealthy.add(url)
                 return {"url": url, **data}
@@ -242,6 +256,45 @@ class SimPoolRouter:
 
         return min(candidates, key=_key)
 
+    def _admit_backend(
+        self, exclude: set[str], payload: dict[str, Any] | None
+    ) -> tuple[str | None, bool]:
+        """Select a backend for open_session, admitting at most one half-open probe."""
+        now = time.monotonic()
+        pool = [u for u in self.backends if u not in exclude]
+        if not pool:
+            return None, False
+        probe_ready = [
+            u
+            for u in pool
+            if self._consec_failures.get(u, 0) > 0
+            and u not in self._probing
+            and now >= self._cooldown_until.get(u, 0.0)
+        ]
+        if probe_ready:
+            cand = min(probe_ready, key=lambda u: self._cooldown_until.get(u, 0.0))
+            self._probing.add(cand)
+            return cand, True
+        healthy = [
+            u
+            for u in pool
+            if u not in self._unhealthy
+            and u not in self._probing
+            and now >= self._cooldown_until.get(u, 0.0)
+        ]
+        if healthy:
+            blocked = set(self.backends) - set(healthy)
+            return self._pick_backend(exclude=blocked, payload=payload), False
+        non_probing = [u for u in pool if u not in self._probing]
+        if not non_probing or exclude or self._probing:
+            return None, False
+        cand = min(
+            non_probing,
+            key=lambda u: (self._cooldown_until.get(u, 0.0), self._reserved.get(u, 0)),
+        )
+        self._probing.add(cand)
+        return cand, True
+
     async def open_session(
         self, payload: dict[str, Any], *, is_disconnected=None, accept: str = ""
     ) -> Any:
@@ -250,12 +303,17 @@ class SimPoolRouter:
         tried: set[str] = set()
         cohort_busy_backends: set[str] = set()
         last_exc: HTTPException | None = None
+        max_attempts = min(len(self.backends), 1 + self.max_failover_attempts)
+        non_busy_attempts = 0
 
         while True:
             while len(tried) < len(self.backends):
-                backend = self._pick_backend(exclude=tried, payload=payload)
+                backend, is_probe = self._admit_backend(tried, payload)
+                if backend is None:
+                    break
                 tried.add(backend)
                 self._reserved[backend] += 1
+                open_gen = self._cooldown_gen.get(backend, 0)
                 req_headers = {"Accept": BINARY_EXECUTE_MEDIA_TYPE}
                 if (
                     len(self.backends) > 1
@@ -324,7 +382,12 @@ class SimPoolRouter:
                                     status_code=resp.status_code, detail=resp.text
                                 )
                         else:
-                            self._unhealthy.discard(backend)
+                            if is_probe:
+                                self._probing.discard(backend)
+                            if open_gen == self._cooldown_gen.get(backend, 0):
+                                self._unhealthy.discard(backend)
+                                self._cooldown_until[backend] = 0.0
+                                self._consec_failures[backend] = 0
                             is_binary = BINARY_EXECUTE_MEDIA_TYPE in resp.headers.get(
                                 "content-type", ""
                             )
@@ -370,6 +433,8 @@ class SimPoolRouter:
                             return meta
                 except BaseException:
                     self._reserved[backend] = max(0, self._reserved[backend] - 1)
+                    if is_probe:
+                        self._probing.discard(backend)
                     raise
                 finally:
                     if not pending.done():
@@ -378,21 +443,30 @@ class SimPoolRouter:
 
                 # Retryable backend failure or cohort-busy probe: release reservation.
                 self._reserved[backend] = max(0, self._reserved[backend] - 1)
+                if is_probe:
+                    self._probing.discard(backend)
                 if is_cohort_busy:
                     continue
+                non_busy_attempts += 1
+                self._cooldown_gen[backend] = self._cooldown_gen.get(backend, 0) + 1
+                fails = self._consec_failures.get(backend, 0) + 1
+                self._consec_failures[backend] = fails
                 if mark_unhealthy:
                     self._unhealthy.add(backend)
                 if self.failover_cooldown_s > 0.0:
-                    self._cooldown_until[backend] = (
-                        time.monotonic() + self.failover_cooldown_s
+                    cd = min(
+                        self.max_failover_cooldown_s,
+                        self.failover_cooldown_s * (2 ** min(fails - 1, 4)),
                     )
-                if len(tried) < len(self.backends):
+                    self._cooldown_until[backend] = time.monotonic() + cd
+                if len(tried) < len(self.backends) and non_busy_attempts < max_attempts:
                     self._failovers += 1
                     logger.warning(
-                        "SimPoolRouter(%s) failing over open from %s (%s) to another backend",
+                        "SimPoolRouter(%s) failing over open from %s (%s, fails=%d) to another backend",
                         self.environment,
                         backend,
                         failover_reason,
+                        fails,
                     )
                     continue
                 break
@@ -417,12 +491,16 @@ class SimPoolRouter:
                     if is_disconnected is not None and await is_disconnected():
                         raise HTTPException(499, "Client disconnected during open")
                     await asyncio.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-                tried.clear()
+                tried.difference_update(cohort_busy_backends)
                 cohort_busy_backends.clear()
                 continue
 
-            assert last_exc is not None
-            raise last_exc
+            if last_exc is not None:
+                raise last_exc
+            raise HTTPException(
+                status_code=503,
+                detail=f"SimPoolRouter({self.environment}) all backends cooling down or probing",
+            )
 
     async def execute(
         self, session_id: str, raw_body: bytes, accept: str

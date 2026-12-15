@@ -30,6 +30,10 @@ class SimPoolCapacityError(RuntimeError):
     """Retryable GPU VRAM capacity or worker OOM/crash error (maps to HTTP 503)."""
 
 
+class SimPoolRenderError(SimPoolCapacityError):
+    """Retryable EGL/OpenGL render initialization error (maps to HTTP 503)."""
+
+
 _OOM_ERROR_TOKENS = (
     "retained simulator process exited before reuse",
     "out of memory",
@@ -59,6 +63,33 @@ _OOM_ERROR_TOKENS = (
     "rpc timed out",
 )
 
+_RENDER_ERROR_TOKENS = (
+    "offscreen framebuffer is not complete",
+    "error 0x8cdd",
+    "gl_framebuffer_unsupported",
+    "gl_framebuffer_incomplete",
+    "failed to initialize egl",
+    "eglinitialize failed",
+    "eglcreatecontext failed",
+    "eglmakecurrent failed",
+    "egl_bad_alloc",
+    "egl_bad_context",
+    "egl_bad_display",
+    "egl_context_lost",
+    "gladloadgl",
+    "could not create opengl context",
+    "failed to create offscreen",
+    "mjr_makecontext",
+)
+
+
+def is_render_init_error(exc: BaseException | str) -> bool:
+    """Return True when an exception or message reflects an EGL/OpenGL render init fault."""
+    if isinstance(exc, SimPoolRenderError):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _RENDER_ERROR_TOKENS)
+
 
 def is_oom_or_crash_error(exc: BaseException, worker: Any = None) -> bool:
     """Return True when an exception reflects GPU OOM or a dead worker process."""
@@ -76,7 +107,7 @@ def _is_retryable_open_http_error(status_code: int, detail: str) -> bool:
         return True
     if status_code == 500:
         low = detail.lower()
-        return any(tok in low for tok in _OOM_ERROR_TOKENS)
+        return is_render_init_error(low) or any(tok in low for tok in _OOM_ERROR_TOKENS)
     return False
 
 

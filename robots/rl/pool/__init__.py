@@ -38,7 +38,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SimPoolRouter": ("robots.rl.pool.router", "SimPoolRouter"),
     # vram
     "_OOM_ERROR_TOKENS": ("robots.rl.pool.vram", "_OOM_ERROR_TOKENS"),
+    "_RENDER_ERROR_TOKENS": ("robots.rl.pool.vram", "_RENDER_ERROR_TOKENS"),
     "SimPoolCapacityError": ("robots.rl.pool.vram", "SimPoolCapacityError"),
+    "SimPoolRenderError": ("robots.rl.pool.vram", "SimPoolRenderError"),
     "_GpuVramMonitor": ("robots.rl.pool.vram", "_GpuVramMonitor"),
     "_is_retryable_open_http_error": (
         "robots.rl.pool.vram",
@@ -47,6 +49,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "_PendingVramTracker": ("robots.rl.pool.vram", "_PendingVramTracker"),
     "_VramReservation": ("robots.rl.pool.vram", "_VramReservation"),
     "is_oom_or_crash_error": ("robots.rl.pool.vram", "is_oom_or_crash_error"),
+    "is_render_init_error": ("robots.rl.pool.vram", "is_render_init_error"),
     # worker
     "_async_recv": ("robots.rl.pool.worker", "_async_recv"),
     "_async_send": ("robots.rl.pool.worker", "_async_send"),
