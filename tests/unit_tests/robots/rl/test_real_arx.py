@@ -340,9 +340,7 @@ def test_stationary_contact_is_partial(station, monkeypatch):
 
 @pytest.mark.parametrize("arm", ["right", "dual"])
 @pytest.mark.parametrize("base_depth", [0.03, 0.008])
-def test_tabletop_center_keeps_low_plate_and_corrects_tall_object(
-    station, arm, base_depth
-):
+def test_tabletop_center_uses_visible_median_at_both_heights(station, arm, base_depth):
     config, calls, views, _ = station
     depth = np.zeros((48, 64), dtype="<f4")
     # This synthetic camera sits at table height, only 8 mm from the lowest points.
@@ -354,7 +352,6 @@ def test_tabletop_center_keeps_low_plate_and_corrects_tall_object(
     depth[20:29, 27:38] = base_depth + 0.03
     rows, cols = np.nonzero(depth)
     median_x_cm = np.median((cols - 32) * depth[rows, cols] / 50) * 100
-    expected_x_cm = 0 if base_depth == 0.03 else median_x_cm
     views["head"]["depth_m_zlib"] = np.frombuffer(zlib.compress(depth.tobytes()), "u1")
     dual = arm == "dual"
     with (
@@ -377,7 +374,7 @@ def test_tabletop_center_keeps_low_plate_and_corrects_tall_object(
         )
         np.testing.assert_allclose(
             result.data["world_xyz"],
-            [expected_x_cm, 0 if dual else 30, 100 * base_depth - 18],
+            [median_x_cm, 0 if dual else 30, 100 * base_depth - 18],
             atol=0.01,
         )
     assert not calls

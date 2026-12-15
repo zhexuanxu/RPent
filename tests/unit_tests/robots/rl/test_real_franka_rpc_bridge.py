@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import threading
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -28,9 +30,7 @@ from scipy.spatial.transform import Rotation
 from robots.dual_franka.env_server import DualFrankaEnvFacade
 from robots.rl.envs.real_franka_common import (
     RobotiqGeometryConfig,
-    debiased_tabletop_object_center,
     infer_handeye_effector_frame,
-    matrix_to_pose_xyzw,
     o_t_ee_to_flange_matrix,
     o_t_ee_to_tcp_pose,
     pose_xyzw_to_matrix,
@@ -39,6 +39,8 @@ from robots.rl.envs.real_franka_common import (
     tcp_to_o_t_ee_pose,
 )
 from robots.rl.envs.real_franka_rpc import resolve_rl_franka_config
+from robots.rl.perception import CameraCapture
+from robots.rl.sim2real import filter_robust_points
 from rpent.utils.rpc.http_rpc import HttpRpcServer
 from tools.rl.run_real_franka import (
     build_toolkit_from_config,
@@ -87,7 +89,11 @@ class _FakeDualFrankaRpcServerBackend:
         }
 
     def reset(self) -> dict[str, Any]:
-        return {"ok": True, "robot_state": self.get_robot_state(), "states": np.zeros(20)}
+        return {
+            "ok": True,
+            "robot_state": self.get_robot_state(),
+            "states": np.zeros(20),
+        }
 
     def get_robot_state(self) -> dict[str, Any]:
         left_local = self.left_pose_rb.copy()
@@ -179,7 +185,9 @@ class _FakeDualFrankaRpcServerBackend:
             "states": np.zeros(20, dtype=np.float32),
         }
 
-    def chunk_step(self, actions: Any, *, return_all_frames: bool = False) -> dict[str, Any]:
+    def chunk_step(
+        self, actions: Any, *, return_all_frames: bool = False
+    ) -> dict[str, Any]:
         del actions, return_all_frames
         return {"observation": {"states": np.zeros(20, dtype=np.float32)}}
 
@@ -193,7 +201,8 @@ def _write_handeye_yaml(path: Path, mat: np.ndarray, effector_frame: str) -> Non
     q = Rotation.from_matrix(mat[:3, :3]).as_quat()
     payload = {
         "parameters": {
-            "eye_on_hand": "ee" in effector_frame.lower() or "link8" in effector_frame.lower(),
+            "eye_on_hand": "ee" in effector_frame.lower()
+            or "link8" in effector_frame.lower(),
             "robot_base_frame": "right_base",
             "robot_effector_frame": effector_frame,
         },
@@ -269,7 +278,9 @@ def test_dual_and_single_arm_on_dual_rpc_bridge_over_http(tmp_path: Path):
     # At depth=0.75 m on principal point (row=240, col=320), world point in right_base is
     # [0.50, 0.2875, 0.69 - 0.75 = -0.06] (right at the midpoint X=0.50, Y=0.2875, Z=-0.06!).
     t_base_cam = np.eye(4, dtype=np.float64)
-    t_base_cam[:3, :3] = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+    t_base_cam[:3, :3] = np.array(
+        [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]
+    )
     t_base_cam[:3, 3] = [0.50, 0.2875, 0.69]
 
     t_wrist = np.eye(4, dtype=np.float64)
@@ -502,8 +513,44 @@ def test_parse_inline_qwen35_and_json_tool_calls():
     assert bad_err == "unclosed_tool_call"
 
 
-def test_oblique_tabletop_debiased_center_and_soft_impedance_pitch_hold(tmp_path: Path):
-    # 1) Simulate a 5cm orange cube [X in 0.44..0.49, Y in 0.05..0.10, Z in -0.06..-0.01]
+@pytest.mark.parametrize("mode", ["single", "dual"])
+def test_sloped_surface_uses_visible_median_for_masks_and_boxes(mode):
+    # The high end is far from the middle. The last column contains depth outliers.
+    row, col = np.indices((21, 41))
+    world = np.stack(
+        [0.35 + 0.005 * col, 0.15 + 0.005 * row, 0.10 + 0.002 * col], axis=-1
+    )
+    world[:, -1] = [2.0, 2.0, 2.0]
+    rgb = np.zeros((*row.shape, 3), dtype=np.uint8)
+    detection = SimpleNamespace(found=True, mask=np.ones(row.shape, bool), box=None)
+    sam = SimpleNamespace(segment=lambda *a, **kw: detection)
+    cfg = {
+        "mode": mode,
+        "t_right_from_left": {"xyz": [0, 0.6, 0], "quat_xyzw": [0, 0, 0, 1]},
+    }
+    with closing(
+        build_toolkit_from_config(cfg, task="offline", dry_run=True, sam3_client=sam)
+    ) as tk:
+        camera = "overview" if mode == "dual" else "third_person"
+        tk._primitives.latest_snapshot.cameras[camera] = CameraCapture(rgb, rgb, world)
+        seg = tk.execute_tool("segment", {"camera": camera, "prompt": "ramp"})
+        mask = tk.execute_tool("back_project", {"mask_id": seg.data["mask_id"]})
+        box = tk.execute_tool(
+            "back_project", {"camera": camera, "step": 0, "box": [0, 0, 21, 41]}
+        )
+
+        # Segment erodes the mask to columns 1..39. MAD retains 0..39 on re-query.
+        y_cm = -10 if mode == "dual" else 20
+        np.testing.assert_allclose(seg.data["world_xyz"], [45, y_cm, 14], atol=0.01)
+        assert seg.data["top_z_cm"] > 17
+        for result in (mask, box):
+            np.testing.assert_allclose(
+                result.data["world_xyz"], [44.75, y_cm, 13.9], atol=0.01
+            )
+
+
+def test_oblique_cube_and_flat_plate_use_filtered_medians():
+    # Simulate a 5cm orange cube [X in 0.44..0.49, Y in 0.05..0.10, Z in -0.06..-0.01]
     # viewed obliquely from X < 0 so 1600 points lie on the front X=0.441 vertical wall
     # and 1400 points lie across the top Z=-0.011 horizontal face.
     rng = np.random.default_rng(42)
@@ -522,14 +569,9 @@ def test_oblique_tabletop_debiased_center_and_soft_impedance_pitch_hold(tmp_path
         ]
     )
     cube_pts = np.vstack([front_wall, top_face])
-    naive_med = np.median(cube_pts, axis=0)
-    debiased = debiased_tabletop_object_center(cube_pts, table_z_m=-0.060)
-    assert naive_med[0] < 0.446  # Naive median pulled >1.9cm toward -X front wall!
-    assert debiased is not None
-    assert debiased[0] == pytest.approx(0.465, abs=0.004)
-    assert debiased[1] == pytest.approx(0.075, abs=0.004)
-    # Z stays at mid-height for stable grasping rather than skimming top_z
-    assert -0.040 < debiased[2] < -0.015
+    cube_median = np.median(filter_robust_points(cube_pts), axis=0)
+    assert cube_median[0] < 0.446
+    assert -0.040 < cube_median[2] < -0.015
 
     # Flat white plate (1cm tall on -0.06m table) must keep median unchanged
     plate_pts = np.column_stack(
@@ -539,10 +581,24 @@ def test_oblique_tabletop_debiased_center_and_soft_impedance_pitch_hold(tmp_path
             rng.uniform(-0.059, -0.050, 800),
         ]
     )
-    plate_c = debiased_tabletop_object_center(plate_pts, table_z_m=-0.060)
-    np.testing.assert_allclose(plate_c, np.median(plate_pts, axis=0), atol=1e-6)
+    cfg = {"mode": "single", "table_height_above_base_m": -0.060}
+    with closing(build_toolkit_from_config(cfg, task="offline", dry_run=True)) as tk:
+        cameras = tk._primitives.latest_snapshot.cameras
+        for points, expected in (
+            (cube_pts, cube_median),
+            (plate_pts, np.median(plate_pts, axis=0)),
+        ):
+            world = points.reshape(-1, 40, 3)
+            cameras["third_person"] = CameraCapture(None, None, world)
+            result = tk.execute_tool(
+                "back_project", {"step": 0, "box": [0, 0, *world.shape[:2]]}
+            )
+            np.testing.assert_allclose(
+                result.data["world_xyz"], expected * 100, atol=0.01
+            )
 
-    # 2) Verify soft-impedance single-pass RPC move_pose + _commanded_rot_gen pitch hold!
+
+def test_soft_impedance_pitch_hold(tmp_path: Path):
     class _SoftImpedanceBackend(_FakeDualFrankaRpcServerBackend):
         def __init__(self) -> None:
             super().__init__(legacy_only=False)
@@ -607,9 +663,18 @@ def test_oblique_tabletop_debiased_center_and_soft_impedance_pitch_hold(tmp_path
                         "right_wrist_camera": str(rw_yaml),
                     },
                     "projection_views": {
-                        "base": {"raw_key": "base_0_rgb", "calibration_key": "base_camera"},
-                        "left_wrist": {"raw_key": "left_wrist_0_rgb", "calibration_key": "left_wrist_camera"},
-                        "right_wrist": {"raw_key": "right_wrist_0_rgb", "calibration_key": "right_wrist_camera"},
+                        "base": {
+                            "raw_key": "base_0_rgb",
+                            "calibration_key": "base_camera",
+                        },
+                        "left_wrist": {
+                            "raw_key": "left_wrist_0_rgb",
+                            "calibration_key": "left_wrist_camera",
+                        },
+                        "right_wrist": {
+                            "raw_key": "right_wrist_0_rgb",
+                            "calibration_key": "right_wrist_camera",
+                        },
                     },
                 },
             }
@@ -667,13 +732,15 @@ def test_resolve_parallel_jaw_orientation_avoids_fr3_q7_hard_stop() -> None:
     # Exact physical right-FR3 home pose: yaw=-94.2 deg with q7=+1.557 rad (+89.2 deg).
     # Commanding yaw=+90 deg directly would twist q7 to ~+4.63 rad past FR3 +-2.8973 limit.
     # Parallel-jaw 180-deg symmetry around +Z_tool MUST fold to yaw=-90 deg (q7 ~ +1.48 rad).
-    current_rot = Rotation.from_euler("xyz", [np.pi, 0.0, np.deg2rad(-94.2)]).as_matrix()
+    current_rot = Rotation.from_euler(
+        "xyz", [np.pi, 0.0, np.deg2rad(-94.2)]
+    ).as_matrix()
     target_rot = Rotation.from_euler("xyz", [np.pi, 0.0, np.pi / 2.0]).as_matrix()
 
-    resolved = resolve_parallel_jaw_orientation(
-        current_rot, target_rot, q7_rad=1.557
+    resolved = resolve_parallel_jaw_orientation(current_rot, target_rot, q7_rad=1.557)
+    rot_err_rad = float(
+        np.linalg.norm(Rotation.from_matrix(current_rot.T @ resolved).as_rotvec())
     )
-    rot_err_rad = float(np.linalg.norm(Rotation.from_matrix(current_rot.T @ resolved).as_rotvec()))
     assert rot_err_rad < np.deg2rad(10.0)
     # Approach axis (+Z_tool) unchanged; jaw closing axis (+X_tool) flipped 180 deg.
     np.testing.assert_allclose(resolved[:, 2], target_rot[:, 2], atol=1e-6)

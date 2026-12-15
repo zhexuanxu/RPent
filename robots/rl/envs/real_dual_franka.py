@@ -34,7 +34,6 @@ from robots.rl.envs.real_franka_common import (
     RobotiqGeometryConfig,
     SafetyConfig,
     compute_dual_franka_coordinates,
-    debiased_tabletop_object_center,
     load_easy_handeye_entry,
     matrix_to_pose_xyzw,
     normalize_realsense_depth_m,
@@ -111,11 +110,6 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
         self.coordinates = compute_dual_franka_coordinates(
             self.t_right_from_left,
             table_height_in_right_base_m=table_height_in_right_base_m,
-        )
-        self._table_z_general_m = float(
-            self.coordinates.points(
-                np.array([0.0, 0.0, float(table_height_in_right_base_m)])
-            )[2]
         )
         self.tool_rotation = self.robotiq.tool_rotation()
         self._camera_raw_keys = {
@@ -213,9 +207,7 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             return float(np.clip(self.env.get_arm_gripper_position(arm), 0.0, 1.0))
         states = self.env.get_arm_states()
         st = (
-            states[arm]
-            if isinstance(states, Mapping)
-            else states[self._arm_index(arm)]
+            states[arm] if isinstance(states, Mapping) else states[self._arm_index(arm)]
         )
         max_m = max(self.robotiq.max_jaw_mm / 1000.0, 1e-4)
         if isinstance(st, Mapping):
@@ -236,9 +228,7 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
             return None, None
         states = getter()
         st = (
-            states[arm]
-            if isinstance(states, Mapping)
-            else states[self._arm_index(arm)]
+            states[arm] if isinstance(states, Mapping) else states[self._arm_index(arm)]
         )
         if isinstance(st, Mapping):
             return st.get("tcp_force"), st.get("tcp_torque")
@@ -272,16 +262,6 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
                 "opening": round(opening, 3),
             }
         return state
-
-    def _surface_sample(
-        self, samples: np.ndarray, z_range_m: list[float] | None = None
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        points, center = super()._surface_sample(samples, z_range_m)
-        if center is not None and len(points) >= 20:
-            center = debiased_tabletop_object_center(
-                points, table_z_m=self._table_z_general_m
-            )
-        return points, center
 
     def _send_arm_o_t_ee_in_right_base(
         self,
@@ -407,9 +387,7 @@ class RealDualFrankaRLPrimitives(RecordedPerception):
                     )
                     pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
                     rot_err = float(
-                        Rotation.from_matrix(
-                            target_world_tool @ cur_tool.T
-                        ).magnitude()
+                        Rotation.from_matrix(target_world_tool @ cur_tool.T).magnitude()
                     )
                     force, torque = self._read_wrench(arm)
                     if wrench_exceeds_limit(force, torque, self.safety):

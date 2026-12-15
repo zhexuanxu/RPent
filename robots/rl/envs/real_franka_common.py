@@ -126,9 +126,7 @@ class RobotiqGeometryConfig:
         else:
             ft_xyz = tuple(float(v) for v in raw.get("f_t_ee_xyz_m", default_ft_xyz))
             if "f_t_ee_rpy_deg" in raw and raw["f_t_ee_rpy_deg"] is not None:
-                ft_rpy = tuple(
-                    math.radians(float(v)) for v in raw["f_t_ee_rpy_deg"]
-                )
+                ft_rpy = tuple(math.radians(float(v)) for v in raw["f_t_ee_rpy_deg"])
             else:
                 ft_rpy = tuple(
                     float(v) for v in raw.get("f_t_ee_rpy_rad", default_ft_rpy)
@@ -501,42 +499,6 @@ def normalize_realsense_depth_m(
         depth_m,
         np.nan,
     ).astype(np.float32)
-
-
-def debiased_tabletop_object_center(
-    points: np.ndarray, *, table_z_m: float = 0.0
-) -> np.ndarray | None:
-    """Compute an oblique-view-debiased 3D center for tabletop objects in General Frame (m).
-
-    An elevated oblique camera sees the top horizontal surface PLUS the camera-facing
-    vertical wall of a 3D block/cup (and 0% of the occluded back wall), pulling naive
-    full-mask ``np.median(points, axis=0)`` ~1.2-2.0 cm toward the camera.
-    When an object extends >=2.2 cm above ``table_z_m`` with >=2.0 cm vertical span,
-    estimate ``(X, Y)`` from the symmetric ``[p15, p85]`` midpoint of its top horizontal
-    surface slab while keeping ``Z = median(z)`` for mid-height grasping.
-    Flat items (plates, coasters, tabletops) keep ``np.median(points, axis=0)`` unchanged.
-    """
-    pts = np.asarray(points, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[0] == 0:
-        return None
-    if pts.shape[0] < 20:
-        return np.median(pts, axis=0)
-    z95 = float(np.percentile(pts[:, 2], 95))
-    z05 = float(np.percentile(pts[:, 2], 5))
-    dz = z95 - z05
-    if (z95 - float(table_z_m)) >= 0.022 and dz >= 0.020:
-        slab_thickness = max(0.009, min(0.014, 0.25 * dz))
-        top_slab = pts[pts[:, 2] >= z95 - slab_thickness]
-        if top_slab.shape[0] >= 16:
-            xy = 0.5 * (
-                np.percentile(top_slab[:, :2], 5, axis=0)
-                + np.percentile(top_slab[:, :2], 95, axis=0)
-            )
-            return np.array(
-                [float(xy[0]), float(xy[1]), float(np.median(pts[:, 2]))],
-                dtype=np.float64,
-            )
-    return np.median(pts, axis=0)
 
 
 _RZ_PI = np.diag([-1.0, -1.0, 1.0])

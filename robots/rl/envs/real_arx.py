@@ -25,10 +25,7 @@ from scipy.spatial.transform import Rotation
 
 from robots.arx5.observation import PoseError, pose_matrix
 from robots.rl.envs.real_arx_rpc import CONTACT_DRIFT_RAD, ArxStation
-from robots.rl.envs.real_franka_common import (
-    debiased_tabletop_object_center,
-    resolve_parallel_jaw_orientation,
-)
+from robots.rl.envs.real_franka_common import resolve_parallel_jaw_orientation
 from robots.rl.geometry import rpy_of, surface_geometry
 from robots.rl.perception import CameraCapture, RecordedPerception
 from rpent.tools import ToolResult
@@ -99,16 +96,6 @@ class RealArxRLPrimitives(RecordedPerception):
         if touched or ratio < 0.5:
             info["geometry_warning"] = "Partial view or sparse depth."
         return info
-
-    def _surface_sample(
-        self, samples: np.ndarray, z_range_m: list[float] | None = None
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        points, center = super()._surface_sample(samples, z_range_m)
-        table_z = self.coordinates.table_height_m
-        # A raised rim alone can pull the top-surface estimate away from a plate's center.
-        if center is not None and table_z is not None and center[2] - table_z >= 0.020:
-            center = debiased_tabletop_object_center(points, table_z_m=table_z)
-        return points, center
 
     def _mask_surface_sample(
         self, samples: np.ndarray, metadata: dict, z_range_m: list[float] | None = None

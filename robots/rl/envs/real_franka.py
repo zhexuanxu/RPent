@@ -35,7 +35,6 @@ from robots.rl.envs.real_franka_common import (
     ConfirmMoveFn,
     RobotiqGeometryConfig,
     SafetyConfig,
-    debiased_tabletop_object_center,
     load_easy_handeye_entry,
     matrix_to_pose_xyzw,
     normalize_realsense_depth_m,
@@ -115,7 +114,6 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             sim2real=effective_s2r,
         )
         self.tool_rotation = self.robotiq.tool_rotation()
-        self._table_z_general_m = float(table_height_above_base_m)
         self.coordinates = Coordinates.from_control(
             {
                 "coordinate_calibration": {
@@ -238,16 +236,6 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
             "env_steps": self.env_steps,
         }
 
-    def _surface_sample(
-        self, samples: np.ndarray, z_range_m: list[float] | None = None
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        points, center = super()._surface_sample(samples, z_range_m)
-        if center is not None and len(points) >= 20:
-            center = debiased_tabletop_object_center(
-                points, table_z_m=self._table_z_general_m
-            )
-        return points, center
-
     def _send_o_t_ee_pose(
         self,
         o_t_ee_mat: np.ndarray,
@@ -368,9 +356,7 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
                     )
                     pos_err = float(np.linalg.norm(target_world_xyz - cur_tcp))
                     rot_err = float(
-                        Rotation.from_matrix(
-                            target_world_tool @ cur_tool.T
-                        ).magnitude()
+                        Rotation.from_matrix(target_world_tool @ cur_tool.T).magnitude()
                     )
                     force, torque = self._read_wrench()
                     if wrench_exceeds_limit(force, torque, self.safety):
@@ -497,19 +483,19 @@ class RealFrankaRLPrimitives(CartesianServoMixin, RecordedPerception):
         """Acquire aligned RGB-D frame from RealSense + hand-eye extrinsic in panda_link0."""
         raw_key = self._camera_raw_keys[camera]
         if self._obs_accepts_key:
-            frames, depths = self.env.get_live_camera_observation(
-                requested_key=raw_key
-            )
+            frames, depths = self.env.get_live_camera_observation(requested_key=raw_key)
         else:
             frames, depths = self.env.get_live_camera_observation()
         meta_all = self.env.get_camera_metadata() or {}
-        if isinstance(meta_all.get("raw_cameras"), Mapping) and raw_key in meta_all[
-            "raw_cameras"
-        ]:
+        if (
+            isinstance(meta_all.get("raw_cameras"), Mapping)
+            and raw_key in meta_all["raw_cameras"]
+        ):
             cam_meta = dict(meta_all["raw_cameras"][raw_key])
-        elif isinstance(meta_all.get("cameras"), Mapping) and raw_key in meta_all[
-            "cameras"
-        ]:
+        elif (
+            isinstance(meta_all.get("cameras"), Mapping)
+            and raw_key in meta_all["cameras"]
+        ):
             cam_meta = dict(meta_all["cameras"][raw_key])
         else:
             cam_meta = dict(meta_all.get(raw_key) or {})
